@@ -427,6 +427,50 @@ def _rate_block(records: Sequence[Mapping[str, Any]]) -> dict[str, int]:
             "abstained": tally(records, "abstained")[0]}
 
 
+# Why an answer was not correct, in the order the report lists them: the scorer's outcomes
+# (a wrong number split into its two parts), then a model call that failed or a system that
+# ended with an error, which can come with any outcome.
+FAILURE_TYPES = ("unsupported", "contradiction", "answered", "abstained", "incomplete",
+                 "call_failed", "error")
+
+
+def failure_types(record: Mapping[str, Any]) -> list[str]:
+    """Why one answer that was not correct failed (``FAILURE_TYPES``, at least one)."""
+    score = record["score"]
+    found = []
+    if score["unsupported"] > 0:
+        found.append("unsupported")
+    if score["contradiction"]:
+        found.append("contradiction")
+    if score["outcome"] in ("answered", "abstained", "incomplete"):
+        found.append(score["outcome"])
+    if record.get("model_errors"):
+        found.append("call_failed")
+    elif record.get("error"):
+        found.append("error")
+    return found
+
+
+def failed_questions(records: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Per view (in ``VIEWS`` order) and question (in the order the records hold them), every
+    question with at least one answer that was not correct: how many of its answers there
+    are, how many failed, and how often each failure type came up among them."""
+    rows: dict[tuple[str, str], dict[str, Any]] = {}
+    for record in records:
+        row = rows.setdefault((record["view"], record["item_id"]), {
+            "view": record["view"], "item_id": record["item_id"],
+            "category": record["category"], "answers": 0, "failed": 0, "types": Counter()})
+        row["answers"] += 1
+        if not record["score"]["correct"]:
+            row["failed"] += 1
+            row["types"].update(failure_types(record))
+    order = {view: i for i, view in enumerate(VIEWS)}
+    failed = [row for row in rows.values() if row["failed"]]
+    failed.sort(key=lambda row: order[row["view"]])  # stable: question order within a view
+    return [{**row, "types": {t: row["types"][t] for t in FAILURE_TYPES if row["types"][t]}}
+            for row in failed]
+
+
 def _p95(values: Sequence[float]) -> float | None:
     if not values:
         return None

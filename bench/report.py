@@ -18,6 +18,7 @@ from .score import (
     VIEW_LABELS,
     VIEWS,
     Difference,
+    failed_questions,
     paired_difference,
     rate_interval,
     summarize,
@@ -324,6 +325,43 @@ def repeat_spread(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
     return lines
 
 
+FAILURE_LABELS = {"unsupported": "unsupported", "contradiction": "contradiction",
+                  "answered": "answered", "abstained": "abstained", "incomplete": "incomplete",
+                  "call_failed": "call failed", "error": "error"}
+FAILURE_LEGEND = (
+    "Every question a system did not answer correctly in at least one repeat, with how many of "
+    "its answers failed and why: `unsupported` = a number no tool output of that run backs; "
+    "`contradiction` = a wrong-scope stand-in for the asked figure; `answered` = figures for "
+    "an unanswerable question; `abstained` = an answerable question declined or left without "
+    "a figure; `incomplete` = an answerable question answered without every expected figure "
+    "or name; `call failed` = a model call still failed after its retries; `error` = the "
+    "system ended with an error. The answers are in the result file's `records` (by `view`, "
+    "`item_id` and `repeat`); `uv run python -m bench.questions --jsonl` prints each question "
+    "with its truth.")
+FAILURE_COUNTS = "A count after a reason is the number of that question's failed answers it fits."
+
+
+def failed_question_lines(records: Sequence[Mapping[str, Any]]) -> list[str]:
+    rows = failed_questions(records)
+    if not rows:
+        return ["No failures: every system answered every question correctly in every repeat."]
+    repeated = any(row["answers"] > 1 for row in rows)
+    legend = f"{FAILURE_LEGEND} {FAILURE_COUNTS}" if repeated else FAILURE_LEGEND
+    lines = [legend, "", "| System | Question | Category | Failed | Why |",
+             "|---|---|---|---:|---|"]
+    for row in rows:
+        why = ", ".join(FAILURE_LABELS[kind] + (f" ×{count}" if repeated else "")
+                        for kind, count in row["types"].items())
+        lines.append(f"| {_short(row['view'])} | `{row['item_id']}` | {row['category']} | "
+                     f"{row['failed']} of {row['answers']} | {why} |")
+    failing = {row["view"] for row in rows}
+    clean = [VIEW_LABELS[view] for view in VIEWS
+             if view not in failing and any(r["view"] == view for r in records)]
+    if clean:
+        lines += ["", f"No failed question: {'; '.join(clean)}."]
+    return lines
+
+
 def render(results: Mapping[str, Any]) -> str:
     meta = results["meta"]
     summary = results.get("summary") or summarize(results["records"])
@@ -398,7 +436,8 @@ def render(results: Mapping[str, Any]) -> str:
     spread = repeat_spread(summary)
     if spread:
         lines += ["", "### Spread across repeats", "", *spread]
-    lines += ["", "Definitions, question set and threats to validity: `bench/README.md`."]
+    lines += ["", "## Failed questions", "", *failed_question_lines(results["records"]),
+              "", "Definitions, question set and threats to validity: `bench/README.md`."]
     return "\n".join(lines)
 
 

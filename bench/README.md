@@ -312,6 +312,13 @@ with a note on how wide an interval is at that size (Wilson, a rate near 50%). A
 to 18 questions, which puts that width at about ±21 to ±26 points: those rows show where to look
 and are not results to quote.
 
+**Failed questions.** The report's last section lists, per system, every question with at least
+one answer that was not correct: its id and category, how many of its answers failed ("2 of
+3"), and why, by the scorer's own terms with a count each: `unsupported`, `contradiction`,
+`answered` (an unanswerable question), `abstained`, `incomplete`, plus `call failed` (a model
+call that still failed after its retries) or `error`. A run with nothing to list says so. The
+answers themselves are in the result file's `records`, by `view`, `item_id` and `repeat`.
+
 **B views.** `B_seen` ("what the user sees") scores the narration plus the aggregates, and gives
 locator credit for the table: an expected number or text counts as shown when its `cell:` or
 `top:` locator finds it in the visible table *and* the table comes from an accepted tool.
@@ -365,7 +372,7 @@ Read these before quoting a number.
   to conclude from.
 - **Rare events.** Near 0% or 100%, when only a few questions move a rate, a percentile
   bootstrap interval is known to come out too narrow. Read such a bracket with the number of
-  questions behind it.
+  questions behind it; the failed-question list shows which ones they are.
 - **Same author for tools and questions.** Many questions use the tools' own vocabulary, which
   favors twotrack's keyword router. Mitigations: no question repeats a routing example or uses
   their ids; paraphrases are tagged; the report splits B's routing by deciding arm (rule,
