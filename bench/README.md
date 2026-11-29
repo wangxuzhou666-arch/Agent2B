@@ -287,7 +287,30 @@ correct.
 
 **Rates** are shares of all answers: Correct, Wrong-number (with its two parts, Unsupported and
 Contradiction), Abstain (the flag, any item; the breakdown gives it for answerable items and the Correct share for unanswerable ones).
-Wilson score confidence intervals are printed next to Correct and Wrong-number.
+
+**Intervals.** The unit of analysis is the question: the repeats of one question share its
+wording, its data and the model, so they are not independent answers, and counting them as such
+would make every interval too narrow. Every rate in the report carries a 95% interval. With one
+repeat it is the Wilson score interval. With more, it is a cluster bootstrap over questions: each
+of 2,000 resamples draws the questions with replacement, a drawn question bringing all of its
+repeats, and the bracket runs from the 2.5th to the 97.5th percentile of the resampled rate. The
+seed is fixed (`BOOTSTRAP_SEED` in `bench/score.py`; the report prints it and the resample
+count), so a result file always renders the same intervals. When every answer to a rate agrees
+(0% or 100%), every resample is the same and the bootstrap interval would have zero width; the
+bracket is then the Wilson interval on the number of questions. Repeats narrow an interval only
+as far as a model's answers to the same question vary.
+
+**Differences against A.** What the benchmark is for is how B (and C) compare with A on the same
+questions. The report gives B seen − A, B text − A and C − A for Correct, Wrong-number and
+Abstain, in percentage points, each with a 95% paired bootstrap interval: every resample draws
+the questions and takes both systems' answers (all repeats) to each drawn question, so the two
+rates are always read on the same questions. This holds for one repeat too. An interval that
+contains 0 means the run does not tell the two systems apart on that rate.
+
+**Groups are small.** The tables by category, language and tag count questions per row and end
+with a note on how wide an interval is at that size (Wilson, a rate near 50%). A category has 10
+to 18 questions, which puts that width at about ±21 to ±26 points: those rows show where to look
+and are not results to quote.
 
 **B views.** `B_seen` ("what the user sees") scores the narration plus the aggregates, and gives
 locator credit for the table: an expected number or text counts as shown when its `cell:` or
@@ -336,7 +359,13 @@ Read these before quoting a number.
 
 - **Small, synthetic, single-domain.** One seeded dataset and a modest question set, so a
   confidence interval on a rate is wide. Use several repeats: temperature zero is not
-  deterministic on most hosted endpoints, and the report prints the spread across repeats.
+  deterministic on most hosted endpoints, and the report prints the spread across repeats. More
+  repeats do not add questions: with 85 questions the interval on an overall rate near 50% is
+  about ±10 points either side however often they are repeated, and no category table is enough
+  to conclude from.
+- **Rare events.** Near 0% or 100%, when only a few questions move a rate, a percentile
+  bootstrap interval is known to come out too narrow. Read such a bracket with the number of
+  questions behind it.
 - **Same author for tools and questions.** Many questions use the tools' own vocabulary, which
   favors twotrack's keyword router. Mitigations: no question repeats a routing example or uses
   their ids; paraphrases are tagged; the report splits B's routing by deciding arm (rule,

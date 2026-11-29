@@ -28,12 +28,13 @@ import bisect
 import itertools
 import json
 import math
+import random
 import re
 import statistics
 import unicodedata
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
-from typing import Any, Literal
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from typing import Any, Literal, NamedTuple
 
 from pydantic import BaseModel
 
@@ -389,11 +390,41 @@ VIEW_LABELS = {
 }
 
 
+def _routed_strict(record: Mapping[str, Any]) -> bool | None:
+    if not record["answerable"] or record.get("routed_ok") is None:
+        return None
+    return bool((record.get("detail") or {}).get("routed_strict"))
+
+
+# Every rate the report prints, as one answer's part in it: True or False when the answer is
+# among those the rate is a share of, None when it is not. The summary's counts and the
+# intervals both read this table, so a rate and its interval always measure the same thing.
+RATES: dict[str, Callable[[Mapping[str, Any]], bool | None]] = {
+    "correct": lambda r: r["score"]["correct"],
+    "wrong_number": lambda r: r["score"]["wrong_number"],
+    "unsupported": lambda r: r["score"]["unsupported"] > 0,
+    "contradiction": lambda r: r["score"]["contradiction"],
+    "abstained": lambda r: r["score"]["abstained"],
+    "abstained_answerable": lambda r: r["score"]["abstained"] if r["answerable"] else None,
+    "correct_unanswerable": lambda r: None if r["answerable"] else r["score"]["correct"],
+    "routing": lambda r: r.get("routed_ok") if r["answerable"] else None,
+    "routing_strict": _routed_strict,
+    "tool_hit": lambda r: r.get("tool_hit") if r["answerable"] else None,
+}
+
+
+def tally(records: Iterable[Mapping[str, Any]], rate: str) -> tuple[int, int]:
+    """(answers that count, answers the rate is a share of)."""
+    parts = [part for part in map(RATES[rate], records) if part is not None]
+    return sum(parts), len(parts)
+
+
 def _rate_block(records: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return {"n": len(records),
-            "correct": sum(1 for r in records if r["score"]["correct"]),
-            "wrong_number": sum(1 for r in records if r["score"]["wrong_number"]),
-            "abstained": sum(1 for r in records if r["score"]["abstained"])}
+            "questions": len({r["item_id"] for r in records}),
+            "correct": tally(records, "correct")[0],
+            "wrong_number": tally(records, "wrong_number")[0],
+            "abstained": tally(records, "abstained")[0]}
 
 
 def _p95(values: Sequence[float]) -> float | None:
@@ -412,27 +443,25 @@ def summarize(records: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]
         if not mine:
             continue
         answerable = [r for r in mine if r["answerable"]]
-        unanswerable = [r for r in mine if not r["answerable"]]
+        abstained_answerable, n_answerable = tally(mine, "abstained_answerable")
+        correct_unanswerable, n_unanswerable = tally(mine, "correct_unanswerable")
+        routed_ok, routed = tally(mine, "routing")
+        hit_ok, hits = tally(mine, "tool_hit")
         latencies = [r["latency_ms"] for r in mine if r.get("latency_ms") is not None]
-        routed = [r for r in answerable if r.get("routed_ok") is not None]
-        hits = [r for r in answerable if r.get("tool_hit") is not None]
         tokens = [r.get("tokens") or {} for r in mine]
         failed = sum(len(r.get("model_errors") or ()) for r in mine)
         block = {
             **_rate_block(mine),
-            "unsupported_answers": sum(1 for r in mine if r["score"]["unsupported"] > 0),
-            "contradiction_answers": sum(1 for r in mine if r["score"]["contradiction"]),
+            "unsupported_answers": tally(mine, "unsupported")[0],
+            "contradiction_answers": tally(mine, "contradiction")[0],
             "caveated": sum(1 for r in mine if r["score"]["caveated"]),
-            "answerable": len(answerable),
-            "abstained_answerable": sum(1 for r in answerable if r["score"]["abstained"]),
-            "unanswerable": len(unanswerable),
-            "correct_unanswerable": sum(1 for r in unanswerable if r["score"]["correct"]),
-            "routing": ({"n": len(routed), "ok": sum(1 for r in routed if r["routed_ok"]),
-                         "strict_ok": sum(1 for r in routed
-                                          if (r.get("detail") or {}).get("routed_strict"))}
-                        if routed else None),
-            "tool_hit": ({"n": len(hits), "ok": sum(1 for r in hits if r["tool_hit"])}
-                         if hits else None),
+            "answerable": n_answerable,
+            "abstained_answerable": abstained_answerable,
+            "unanswerable": n_unanswerable,
+            "correct_unanswerable": correct_unanswerable,
+            "routing": ({"n": routed, "ok": routed_ok,
+                         "strict_ok": tally(mine, "routing_strict")[0]} if routed else None),
+            "tool_hit": {"n": hits, "ok": hit_ok} if hits else None,
             "latency_ms_avg": round(statistics.fmean(latencies), 1) if latencies else None,
             "latency_ms_p95": round(_p95(sorted(latencies)), 1) if latencies else None,
             "prompt_tokens": sum(t.get("prompt") or 0 for t in tokens),
@@ -485,3 +514,109 @@ def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
     center = (p + z * z / (2 * n)) / denominator
     half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / denominator
     return (max(0.0, center - half), min(1.0, center + half))
+
+
+# ---------------------------------------------------------------- intervals by question
+
+# The question is the unit of analysis: the repeats of one question are not independent
+# answers (same wording, same data, same model), so every resample draws questions and each
+# drawn question brings all of its repeats. Fixed count and seed: a result file always gets
+# the same intervals, and the report prints both.
+BOOTSTRAP_RESAMPLES = 2000
+BOOTSTRAP_SEED = 1129
+
+
+class Difference(NamedTuple):
+    """One rate of a system minus the same rate of another, on the questions both answered."""
+
+    questions: int
+    estimate: float
+    low: float
+    high: float
+
+
+def per_question(records: Iterable[Mapping[str, Any]], rate: str) -> dict[str, tuple[int, int]]:
+    """Question id -> (answers that count, answers the rate is a share of), for each question
+    that has any, in id order so the draws do not depend on the order of the records."""
+    cells: dict[str, list[int]] = {}
+    for record in records:
+        part = RATES[rate](record)
+        if part is None:
+            continue
+        cell = cells.setdefault(record["item_id"], [0, 0])
+        cell[0] += int(part)
+        cell[1] += 1
+    return {question: (k, n) for question, (k, n) in sorted(cells.items())}
+
+
+def _share(counts: Sequence[tuple[int, int]], draw: Iterable[int]) -> float:
+    hits = total = 0
+    for i in draw:
+        hits += counts[i][0]
+        total += counts[i][1]
+    return hits / total
+
+
+def _percentiles(questions: int, statistic: Callable[[Sequence[int]], float]
+                 ) -> tuple[float, float]:
+    """The 2.5th and 97.5th percentiles of ``statistic`` over ``BOOTSTRAP_RESAMPLES`` draws of
+    ``questions`` question indices with replacement."""
+    rng = random.Random(BOOTSTRAP_SEED)
+    population = range(questions)
+    estimates = [statistic(rng.choices(population, k=questions))
+                 for _ in range(BOOTSTRAP_RESAMPLES)]
+    cuts = statistics.quantiles(estimates, n=40, method="inclusive")  # 1/40 ... 39/40
+    return cuts[0], cuts[-1]
+
+
+def _bootstrap(counts: Sequence[tuple[int, int]]) -> tuple[float, float] | None:
+    if not counts:
+        return None
+    return _percentiles(len(counts), lambda draw: _share(counts, draw))
+
+
+def cluster_interval(records: Iterable[Mapping[str, Any]], rate: str
+                     ) -> tuple[float, float] | None:
+    """95% percentile interval of a rate from the bootstrap over questions; None when no
+    answer is part of the rate."""
+    return _bootstrap(list(per_question(records, rate).values()))
+
+
+def rate_interval(records: Iterable[Mapping[str, Any]], rate: str
+                  ) -> tuple[float, float] | None:
+    """95% interval of a rate with the question as the unit: Wilson when each question gave
+    one answer to it (the interval the report always printed for a single repeat), else the
+    bootstrap over questions. None when no answer is part of the rate.
+
+    When every answer agrees (0% or 100%) every resample is the same and the bootstrap
+    interval has zero width, as if the rate were known exactly; then it is the Wilson
+    interval on the questions, what one answer per question would give."""
+    counts = list(per_question(records, rate).values())
+    if not counts:
+        return None
+    hits, total = sum(k for k, _ in counts), sum(n for _, n in counts)
+    if all(n == 1 for _, n in counts):
+        return wilson(hits, total)
+    if hits in (0, total):
+        return wilson(len(counts) if hits else 0, len(counts))
+    return _bootstrap(counts)
+
+
+def paired_difference(records: Iterable[Mapping[str, Any]],
+                      baseline: Iterable[Mapping[str, Any]], rate: str) -> Difference | None:
+    """``records``' rate minus ``baseline``'s on the questions both have answers to, with a
+    95% interval from the paired bootstrap: each resample draws those questions and takes both
+    sides' answers (every repeat) to each, so both rates are always read on the same
+    questions. None when they share no question."""
+    mine, theirs = per_question(records, rate), per_question(baseline, rate)
+    shared = sorted(mine.keys() & theirs.keys())
+    if not shared:
+        return None
+    ours = [mine[q] for q in shared]
+    base = [theirs[q] for q in shared]
+
+    def gap(draw: Sequence[int]) -> float:
+        return _share(ours, draw) - _share(base, draw)
+
+    low, high = _percentiles(len(shared), gap)
+    return Difference(len(shared), gap(range(len(shared))), low, high)

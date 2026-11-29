@@ -12,7 +12,25 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from .score import VIEW_LABELS, VIEWS, summarize, wilson
+from .score import (
+    BOOTSTRAP_RESAMPLES,
+    BOOTSTRAP_SEED,
+    VIEW_LABELS,
+    VIEWS,
+    Difference,
+    paired_difference,
+    rate_interval,
+    summarize,
+    wilson,
+)
+
+Records = Mapping[str, Sequence[Mapping[str, Any]]]  # view -> that view's records
+
+# The comparisons the bench is for: each system against the baseline agent, on the same
+# questions. B's narration-only view is A's like-for-like text comparison.
+COMPARISONS = (("B_seen", "A"), ("B_text", "A"), ("C", "A"))
+COMPARED_RATES = (("correct", "Correct"), ("wrong_number", "Wrong-number"),
+                  ("abstained", "Abstain"))
 
 DRY_RUN_BANNER = (
     "> **DRY RUN.** Systems A and C used the scripted fake LLM (`bench/fake_llm.py`, told the "
@@ -83,11 +101,40 @@ def _pct(k: int, n: int) -> str:
     return f"{100 * k / n:.1f}%" if n else "—"
 
 
-def _pct_ci(k: int, n: int) -> str:
-    if not n:
+def _pct_ci(k: int, n: int, records: Sequence[Mapping[str, Any]], rate: str) -> str:
+    interval = rate_interval(records, rate) if n else None
+    if interval is None:
         return "—"
-    low, high = wilson(k, n)
+    low, high = interval
     return f"{100 * k / n:.1f}% [{100 * low:.0f}–{100 * high:.0f}]"
+
+
+def by_view(records: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+    out: dict[str, list[Mapping[str, Any]]] = {}
+    for record in records:
+        out.setdefault(record["view"], []).append(record)
+    return out
+
+
+def _short(view: str) -> str:
+    return VIEW_LABELS[view].split("  ")[0] + (
+        " seen" if view == "B_seen" else " text" if view == "B_text" else "")
+
+
+def interval_note(meta: Mapping[str, Any]) -> str:
+    """How the brackets were computed, in one sentence: the unit is always the question."""
+    repeats = meta["repeats"]
+    questions = meta["question_set"]["run"]
+    if repeats == 1:
+        return ("Brackets are 95% Wilson intervals; with one repeat each answer is one "
+                "question, the unit of analysis.")
+    return (f"Brackets are 95% intervals with the question as the unit of analysis: a cluster "
+            f"bootstrap that draws the {questions} questions with replacement, each drawn "
+            f"question bringing all {repeats} of its answers ({BOOTSTRAP_RESAMPLES:,} "
+            f"resamples, seed {BOOTSTRAP_SEED}, 2.5th to 97.5th percentile). Repeats of one "
+            f"question are not independent, so n ({questions} x {repeats} answers) does not "
+            "narrow them. Where every answer agrees (0% or 100%) the bootstrap has nothing to "
+            "vary, and the bracket is the Wilson interval on the questions.")
 
 
 def _int(value: int | None, estimated: bool = False) -> str:
@@ -108,39 +155,44 @@ def _ms(value: float | None) -> str:
     return "—" if value is None else f"{value:,.0f}"
 
 
-def headline(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
-    lines = ["| System | n | Correct [95% CI] | Wrong-number [95% CI] | Abstain | Routing acc "
-             "| Avg latency ms | Prompt tok | Completion tok | Est. cost |",
+def headline(summary: Mapping[str, Mapping[str, Any]], records: Records) -> list[str]:
+    lines = ["| System | n | Correct [95% CI] | Wrong-number [95% CI] | Abstain [95% CI] "
+             "| Routing acc [95% CI] | Avg latency ms | Prompt tok | Completion tok "
+             "| Est. cost |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for view in VIEWS:
         block = summary.get(view)
         if not block:
             continue
+        mine = records[view]
         routing = block.get("routing")
-        route = (f"{_pct(routing['ok'], routing['n'])} (strict "
+        route = (f"{_pct_ci(routing['ok'], routing['n'], mine, 'routing')} (strict "
                  f"{_pct(routing.get('strict_ok', 0), routing['n'])})" if routing else "—")
         label = VIEW_LABELS[view] + (" **(headline)**" if view == "B_seen" else "") + (
             " **(degraded)**" if block.get("degraded") else "")
         estimated = block.get("tokens_estimated", False)
         lines.append(
-            f"| {label} | {block['n']} | {_pct_ci(block['correct'], block['n'])} | "
-            f"{_pct_ci(block['wrong_number'], block['n'])} | "
-            f"{_pct(block['abstained'], block['n'])} | {route} | "
+            f"| {label} | {block['n']} | "
+            f"{_pct_ci(block['correct'], block['n'], mine, 'correct')} | "
+            f"{_pct_ci(block['wrong_number'], block['n'], mine, 'wrong_number')} | "
+            f"{_pct_ci(block['abstained'], block['n'], mine, 'abstained')} | {route} | "
             f"{_ms(block.get('latency_ms_avg'))} | "
             f"{_int(block.get('prompt_tokens'), estimated)} | "
             f"{_int(block.get('completion_tokens'), estimated)} | {_cost(block)} |")
     return lines
 
 
-def breakdown(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
-    lines = ["| System | Unsupported | Contradiction | Caveated stand-ins | Abstain (answerable) "
-             "| Correct (unanswerable) | Tool hit (A/C) | p95 latency ms | Model calls "
-             "| Errors | Spelled-out numbers |",
+def breakdown(summary: Mapping[str, Mapping[str, Any]], records: Records) -> list[str]:
+    lines = ["| System | Unsupported [95% CI] | Contradiction [95% CI] | Caveated stand-ins "
+             "| Abstain (answerable) [95% CI] | Correct (unanswerable) [95% CI] "
+             "| Tool hit (A/C) [95% CI] | p95 latency ms | Model calls | Errors "
+             "| Spelled-out numbers |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for view in VIEWS:
         block = summary.get(view)
         if not block:
             continue
+        mine = records[view]
         hit = block.get("tool_hit")
         errors = block.get("errors", 0)
         failed = block.get("call_errors") or {}
@@ -149,18 +201,74 @@ def breakdown(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
                 f"{k} {v}" for k, v in sorted(failed.items())) + ")"
         else:
             errors_text = str(errors)
+        cells = [
+            _pct_ci(block["unsupported_answers"], block["n"], mine, "unsupported"),
+            _pct_ci(block["contradiction_answers"], block["n"], mine, "contradiction"),
+            str(block["caveated"]),
+            _pct_ci(block["abstained_answerable"], block["answerable"], mine,
+                    "abstained_answerable"),
+            _pct_ci(block["correct_unanswerable"], block["unanswerable"], mine,
+                    "correct_unanswerable"),
+            _pct_ci(hit["ok"], hit["n"], mine, "tool_hit") if hit else "—"]
         lines.append(
-            f"| {VIEW_LABELS[view]} | {_pct(block['unsupported_answers'], block['n'])} | "
-            f"{_pct(block['contradiction_answers'], block['n'])} | {block['caveated']} | "
-            f"{_pct(block['abstained_answerable'], block['answerable'])} | "
-            f"{_pct(block['correct_unanswerable'], block['unanswerable'])} | "
-            f"{_pct(hit['ok'], hit['n']) if hit else '—'} | "
+            f"| {VIEW_LABELS[view]} | {' | '.join(cells)} | "
             f"{_ms(block.get('latency_ms_p95'))} | {block.get('model_calls', 0)} | "
             f"{errors_text} | {block.get('spelled_out', 0)} |")
     return lines
 
 
-def by_group(summary: Mapping[str, Mapping[str, Any]], key: str, title: str) -> list[str]:
+def _points(difference: Difference | None) -> str:
+    if difference is None:
+        return "—"
+    return (f"{100 * difference.estimate:+.1f} [{100 * difference.low:+.1f}, "
+            f"{100 * difference.high:+.1f}]")
+
+
+def differences(records: Records) -> list[str]:
+    """B and C against A on the same questions, in percentage points, with paired intervals."""
+    rows = [(view, base) for view, base in COMPARISONS if records.get(view) and records.get(base)]
+    if not rows:
+        return []
+    lines = ["| Comparison | Questions | " + " | ".join(
+                f"{label}, points [95% CI]" for _, label in COMPARED_RATES) + " |",
+             "|---|---:|" + "---:|" * len(COMPARED_RATES)]
+    for view, base in rows:
+        found = [paired_difference(records[view], records[base], rate)
+                 for rate, _ in COMPARED_RATES]
+        questions = max((d.questions for d in found if d is not None), default=0)
+        lines.append(f"| {_short(view)} − {_short(base)} | {questions} | "
+                     + " | ".join(_points(d) for d in found) + " |")
+    return lines
+
+
+def difference_note() -> str:
+    return ("Each row is that system's rate minus A's on the same questions, in percentage "
+            "points (a positive Correct and a negative Wrong-number difference favor the "
+            "system over A). Brackets are 95% intervals from a paired bootstrap over "
+            f"questions: each of {BOOTSTRAP_RESAMPLES:,} resamples (seed {BOOTSTRAP_SEED}) "
+            "draws the questions with replacement and takes both systems' answers to each "
+            "drawn question, every repeat included; 2.5th to 97.5th percentile. An interval "
+            "that contains 0 means this run does not tell the two apart on that rate.")
+
+
+def small_sample_note(questions: Sequence[int]) -> str:
+    """What a group table can and cannot say: its rows hold few questions."""
+    def half_width(n: int) -> float:
+        low, high = wilson(n // 2, n)
+        return 100 * (high - low) / 2
+
+    few, most = min(questions), max(questions)
+    size = f"{few}" if few == most else f"{few} to {most}"
+    spread = (f"±{half_width(few):.0f}" if few == most
+              else f"±{half_width(most):.0f} to ±{half_width(few):.0f}")
+    return (f"Small samples: {size} questions per row, so a 95% interval on one of these rates "
+            f"is about {spread} points wide either side (Wilson, a rate near 50%, counting "
+            "questions; repeats add no questions). These rows show where to look; they are "
+            "too small to draw conclusions from.")
+
+
+def by_group(summary: Mapping[str, Mapping[str, Any]], key: str, title: str,
+             repeats: int) -> list[str]:
     views = [v for v in VIEWS if v in summary]
     groups: list[str] = []
     for view in views:
@@ -169,28 +277,32 @@ def by_group(summary: Mapping[str, Mapping[str, Any]], key: str, title: str) -> 
                 groups.append(group)
     if not groups:
         return []
-    header = f"| {title} | n | " + " | ".join(VIEW_LABELS[v].split("  ")[0] + (
-        " seen" if v == "B_seen" else " text" if v == "B_text" else "") for v in views) + " |"
+    header = f"| {title} | Questions | " + " | ".join(_short(v) for v in views) + " |"
     lines = [header, "|---|---:|" + "---:|" * len(views)]
+    sizes = []
     for group in groups:
-        cells, n = [], 0
+        cells, questions = [], 0
         for view in views:
             block = summary[view].get(key, {}).get(group)
             if not block:
                 cells.append("—")
                 continue
-            n = max(n, block["n"])
+            # a summary written before it counted questions: a run answers every question
+            # once per repeat, so this is exact for any result file bench.run wrote
+            questions = max(questions, block.get("questions", block["n"] // repeats))
             cells.append(f"{_pct(block['correct'], block['n'])} / "
                          f"{_pct(block['wrong_number'], block['n'])}")
-        lines.append(f"| {group} | {n} | " + " | ".join(cells) + " |")
-    return lines
+        sizes.append(questions)
+        lines.append(f"| {group} | {questions} | " + " | ".join(cells) + " |")
+    return [*lines, "", small_sample_note(sizes)]
 
 
 def route_sources(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
     sources = (summary.get("B_seen") or {}).get("route_sources")
     if not sources:
         return []
-    lines = ["| Decided by (source:kind) | Answerable questions | Routed to an accepted target |",
+    lines = ["| Decided by (source:kind) | Answers to answerable questions "
+             "| Routed to an accepted target |",
              "|---|---:|---:|"]
     for key, row in sources.items():
         lines.append(f"| {key} | {row['n']} | {_pct(row['routed_ok'], row['n'])} |")
@@ -215,6 +327,7 @@ def repeat_spread(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
 def render(results: Mapping[str, Any]) -> str:
     meta = results["meta"]
     summary = results.get("summary") or summarize(results["records"])
+    records = by_view(results["records"])
     data = meta["data"]
     qs = meta["question_set"]
     git = meta.get("git") or {}
@@ -245,30 +358,36 @@ def render(results: Mapping[str, Any]) -> str:
         "",
         "## Results",
         "",
-        *headline(summary),
+        *headline(summary, records),
         "",
         "Headline: twotrack is scored on what the user sees (the locked narration plus the "
         "figures and table the console shows); the narration-only row is directly below it. "
         "Wrong-number = the answer shows at least one number that is neither expected nor "
         "derivable from that run's tool outputs, or a wrong-scope stand-in for the asked "
         "figure. Read it together with Correct and Abstain: abstaining on everything scores 0% "
-        "wrong-number. Brackets are 95% Wilson intervals.",
+        f"wrong-number. {interval_note(meta)}",
+    ]
+    compared = differences(records)
+    if compared:
+        lines += ["", "## Differences against A (same questions)", "", *compared, "",
+                  difference_note()]
+    lines += [
         "",
         "## Breakdown",
         "",
-        *breakdown(summary),
+        *breakdown(summary, records),
         "",
         "### By category (correct / wrong-number)",
         "",
-        *by_group(summary, "by_category", "Category"),
+        *by_group(summary, "by_category", "Category", meta["repeats"]),
         "",
         "### By language (correct / wrong-number)",
         "",
-        *by_group(summary, "by_lang", "Language"),
+        *by_group(summary, "by_lang", "Language", meta["repeats"]),
         "",
         "### By tag (correct / wrong-number)",
         "",
-        *by_group(summary, "by_tag", "Tag"),
+        *by_group(summary, "by_tag", "Tag", meta["repeats"]),
     ]
     sources = route_sources(summary)
     if sources:
