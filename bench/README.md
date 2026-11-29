@@ -38,6 +38,10 @@ TWOTRACK_LLM_BASE_URL=... TWOTRACK_LLM_API_KEY=... uv run python -m bench.run \
 # inspect the question set
 uv run python -m bench.questions            # composition
 uv run python -m bench.questions --jsonl    # every item with its truth
+
+# human adjudication: export what to judge, import the verdicts (bench/adjudications/)
+uv run python -m bench.adjudicate export bench/results/<file>.json --out <queue.json>
+uv run python -m bench.adjudicate import <verdicts.json> --queue <queue.json>
 ```
 
 The key is read from `TWOTRACK_LLM_API_KEY` only (never a flag), never printed and never
@@ -364,6 +368,20 @@ different) or the questions they ran, the tables are still printed, under a bann
 each value and the runs that have it. Dry runs and degraded runs are named in banners too.
 Nothing in the comparison tests one model against another: it lines up each model's own A-to-B
 gap. With one file, `bench.report` writes the single-run report as before.
+
+## Adjudication
+
+The rule scorer decides every answer; the repo owner also judges by hand every answer it does
+not mark correct, every pass with a risk flag a rule can see, and a seeded random sample of the
+other passes, so their false-pass rate is estimated rather than assumed. No model judges.
+`bench.adjudicate export` writes a queue (one item per group of identical answers, B's router
+ask-backs also as batches), a click-through page shows it and hands the decisions back, and
+`bench.adjudicate import` writes them to `bench/adjudications/<run id>.jsonl`, one line per
+answer keyed by the hash of what that view presented. `bench.report` then shows automatic and
+adjudicated numbers side by side, with coverage, movement, the false-pass estimate and the
+differences against A; the comparison has an Adjudication column (none, partial, complete) and
+uses adjudicated rates only when every run is complete. Selection rules, the queue schema, the
+format the page hands back and the verdict lines: `bench/adjudications/README.md`.
 
 ## Budget
 
