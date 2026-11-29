@@ -8,6 +8,11 @@ Several result files (``python -m bench.report a.json b.json``), one model each,
 side-by-side comparison; runs whose question set, commit, scorer version or questions differ
 are flagged above the tables.
 
+When the run has a verdict file (``bench/adjudications/<run id>.jsonl``, written by
+``bench.adjudicate``), the report adds the adjudicated numbers beside the automatic ones:
+coverage, outcomes, movement, the false-pass estimate from the sample, and the differences
+against A. A comparison uses adjudicated rates only when every run's adjudication is complete.
+
 The rates are always counted from the records (``summary_of``), so a file renders with the
 outcome columns of this version whichever version wrote its summary; the header names the
 scorer version that scored the records.
@@ -34,6 +39,7 @@ from .score import (
     summarize,
     wilson,
 )
+from .verdicts import ADJUDICATIONS, COVERAGE_REASONS, Adjudicated, load, run_id
 
 Records = Mapping[str, Sequence[Mapping[str, Any]]]  # view -> that view's records
 
@@ -467,7 +473,133 @@ def failed_question_lines(records: Sequence[Mapping[str, Any]]) -> list[str]:
     return lines
 
 
-def render(results: Mapping[str, Any]) -> str:
+ADJUDICATED_RATES = OUTCOME_RATES
+COVERAGE_WORDS = {"failure": "answers the scorer did not mark correct",
+                  "flagged": "flagged passes", "sample": "sampled passes",
+                  "companion": "companion passes"}
+
+
+def adjudication_state(adjudication: Adjudicated | None) -> str:
+    """none, partial (k of n queued answers) or complete, for the header and the comparison."""
+    if adjudication is None or adjudication.state == "none":
+        return "none"
+    done, queued = adjudication.queued()
+    return "complete" if adjudication.state == "complete" else f"partial ({done} of {queued})"
+
+
+def ignored_warning(adjudication: Adjudicated) -> list[str]:
+    if not adjudication.ignored:
+        return []
+    parts = [(adjudication.stale, "whose answer no longer matches the file (answer hash)"),
+             (adjudication.unknown, "for an answer this file does not hold"),
+             (adjudication.invalid, "with an outcome no answer to that question can have"),
+             (adjudication.duplicate, "repeating an answer an earlier line decided (the later "
+                                      "line is used)")]
+    return [f"> **Warning:** {adjudication.ignored} verdict line(s) ignored: "
+            + "; ".join(f"{n} {why}" for n, why in parts if n) + ".", ""]
+
+
+def coverage_line(adjudication: Adjudicated, n: int) -> str:
+    parts = []
+    for reason in COVERAGE_REASONS:
+        got, total = adjudication.coverage[reason]
+        if total or got:
+            parts.append(f"{got} of {total} {COVERAGE_WORDS[reason]}")
+    other = (f"; {adjudication.other} more outside the current queue" if adjudication.other
+             else "")
+    pool = sum(adjudication.pool.values())
+    return (f"Judged by hand: {', '.join(parts)}{other}. {adjudication.left} of {n} answers "
+            f"keep their automatic outcome in the adjudicated rows, {pool} of them unflagged "
+            "passes outside the queue, which the sample stands for. Companion passes are "
+            "unflagged passes judged by the decision on a failure or flagged pass they are "
+            "grouped with (the same answer, or the other B view of it).")
+
+
+def side_by_side(records: Records, judged: Records) -> list[str]:
+    outcomes = " | ".join(f"{label} [95% CI]" for _, label in ADJUDICATED_RATES)
+    lines = [f"| System | Scoring | n | {outcomes} |",
+             "|---|---|---:|" + "---:|" * len(ADJUDICATED_RATES)]
+    for view in VIEWS:
+        if not records.get(view):
+            continue
+        for how, mine in (("automatic", records[view]), ("adjudicated", judged[view])):
+            n = len(mine)
+            cells = " | ".join(_pct_ci(sum(1 for r in mine if r["score"]["outcome"] == rate), n,
+                                       mine, rate) for rate, _ in ADJUDICATED_RATES)
+            lines.append(f"| {VIEW_LABELS[view] if how == 'automatic' else ''} | {how} | {n} | "
+                         f"{cells} |")
+    return lines
+
+
+def movement_lines(adjudication: Adjudicated) -> list[str]:
+    order = {outcome: i for i, (outcome, _) in enumerate(OUTCOME_RATES)}
+    rows = sorted(adjudication.movement.items(),
+                  key=lambda e: (VIEWS.index(e[0][0]), order[e[0][1]], order[e[0][2]]))
+    lines = ["| System | Automatic | Adjudicated | Answers |", "|---|---|---|---:|"]
+    for (view, auto, judged), count in rows:
+        same = " (unchanged)" if auto == judged else ""
+        lines.append(f"| {_short(view)} | {auto} | {judged}{same} | {count} |")
+    return lines
+
+
+def false_pass_lines(adjudication: Adjudicated) -> list[str]:
+    """The share of sampled passes judged not correct, per view and over all views."""
+    sample = by_view(adjudication.sample)
+    if not adjudication.sample:
+        return ["No sampled pass has been judged yet, so the false-pass rate of the passes "
+                "outside the queue is not estimated."]
+    lines = ["| System | Sampled passes judged | Judged not correct | False-pass rate [95% CI] "
+             "| Unflagged passes outside the queue |", "|---|---:|---:|---:|---:|"]
+    rows = [(view, sample[view], adjudication.pool[view]) for view in VIEWS if view in sample]
+    rows.append(("all", adjudication.sample, sum(adjudication.pool.values())))
+    for view, mine, pool in rows:
+        wrong = sum(1 for r in mine if not r["score"]["correct"])
+        interval = rate_interval(mine, "correct")
+        cell = "—" if interval is None else (
+            f"{100 * wrong / len(mine):.1f}% [{100 * (1 - interval[1]):.0f}–"
+            f"{100 * (1 - interval[0]):.0f}]")
+        label = "**all views**" if view == "all" else _short(view)
+        lines.append(f"| {label} | {len(mine)} | {wrong} | {cell} | {pool} |")
+    return lines
+
+
+FALSE_PASS_NOTE = (
+    "The sample is drawn at random (seeded) from the groups of identical answers whose every "
+    "answer is an unflagged pass and that hold no queued answer; every answer of a drawn group "
+    "counts. The false-pass rate is the share of those answers the adjudicator judged not "
+    "correct, with the same interval as the outcomes (the question as the unit). It estimates "
+    "the rate among the unflagged passes outside the queue, which keep their automatic outcome "
+    "in the adjudicated rows.")
+
+
+def adjudication_lines(results: Mapping[str, Any], adjudication: Adjudicated | None,
+                       records: Records) -> list[str]:
+    rid = run_id(results["meta"])
+    if adjudication is None or not adjudication.found:
+        return [f"No verdict file for run `{rid}`: every number in this report is the "
+                "automatic scorer's."]
+    warning = ignored_warning(adjudication)
+    if adjudication.state == "none":
+        return [*warning, f"The verdict file for run `{rid}` holds no verdict that applies: "
+                "every number in this report is the automatic scorer's."]
+    judged = by_view(adjudication.records)
+    lines = [*warning, coverage_line(adjudication, len(results["records"])), "",
+             *side_by_side(records, judged), "",
+             "Adjudicated rows: the adjudicator's outcome where a verdict holds, the automatic "
+             "one elsewhere; same outcomes and intervals as the Results table.", "",
+             "### Movement (adjudicated answers)", "", *movement_lines(adjudication), "",
+             "### False passes among the passes outside the queue", "",
+             *false_pass_lines(adjudication)]
+    if adjudication.sample:
+        lines += ["", FALSE_PASS_NOTE]
+    compared = differences(judged)
+    if compared:
+        lines += ["", "### Differences against A, adjudicated", "", *compared, "",
+                  "As the differences above, on the adjudicated outcomes."]
+    return lines
+
+
+def render(results: Mapping[str, Any], adjudication: Adjudicated | None = None) -> str:
     meta = results["meta"]
     summary = summary_of(results)
     records = by_view(results["records"])
@@ -500,6 +632,7 @@ def render(results: Mapping[str, Any]) -> str:
         f"`{git.get('commit', 'unknown')[:12]}`"
         f"{' (uncommitted changes)' if git.get('dirty') else ''}",
         *rescore_lines(meta),
+        f"- Adjudication: {adjudication_state(adjudication)} (run id `{run_id(meta)}`)",
         "",
         "## Results",
         "",
@@ -520,6 +653,7 @@ def render(results: Mapping[str, Any]) -> str:
     if compared:
         lines += ["", "## Differences against A (same questions)", "", *compared, "",
                   difference_note()]
+    lines += ["", "## Adjudicated", "", *adjudication_lines(results, adjudication, records)]
     lines += [
         "",
         "## Breakdown",
@@ -565,12 +699,15 @@ def render(results: Mapping[str, Any]) -> str:
 class Run:
     """One result file in a comparison: its file name, meta, summary and records by view."""
 
-    def __init__(self, name: str, results: Mapping[str, Any]) -> None:
+    def __init__(self, name: str, results: Mapping[str, Any],
+                 adjudication: Adjudicated | None = None) -> None:
         self.name = name
         self.meta = results["meta"]
         self.summary = summary_of(results)
         self.records = by_view(results["records"])
         self.questions = sorted({r["item_id"] for r in results["records"]})
+        self.adjudication = adjudication
+        self.judged = by_view(adjudication.records) if adjudication else self.records
 
 
 def run_labels(runs: Sequence[Run]) -> list[str]:
@@ -659,8 +796,9 @@ def _retries(meta: Mapping[str, Any]) -> str:
 
 def runs_table(runs: Sequence[Run]) -> list[str]:
     lines = ["| Run | File | Model id | Model named in the replies (calls) | Date | Commit "
-             "| Scorer | Evidence | Question set | Questions | Repeats | Retries | Degraded |",
-             "|---:|---|---|---|---|---|---|---|---|---|---:|---:|---|"]
+             "| Scorer | Evidence | Question set | Questions | Repeats | Retries | Degraded "
+             "| Adjudication |",
+             "|---:|---|---|---|---|---|---|---|---|---|---:|---:|---|---|"]
     for i, run in enumerate(runs, 1):
         meta = run.meta
         degraded = (f"yes ({meta.get('failed_calls', 0)} failed calls)"
@@ -670,11 +808,17 @@ def runs_table(runs: Sequence[Run]) -> list[str]:
             f"{_commit(meta)} | {_scorer(run)} | {evidence_source(meta)} | "
             f"`{meta['question_set']['digest']}` | "
             f"{_questions_run(run)} | "
-            f"{meta['repeats']} | {_retries(meta)} | {degraded} |")
+            f"{meta['repeats']} | {_retries(meta)} | {degraded} | "
+            f"{adjudication_state(run.adjudication)} |")
     return lines
 
 
-def rates_table(runs: Sequence[Run], labels: Sequence[str]) -> list[str]:
+def _measured(run: Run, adjudicated: bool) -> Records:
+    return run.judged if adjudicated else run.records
+
+
+def rates_table(runs: Sequence[Run], labels: Sequence[str], adjudicated: bool = False
+                ) -> list[str]:
     lines = ["| System | Rate | " + " | ".join(labels) + " |",
              "|---|---|" + "---:|" * len(runs)]
     for view in VIEWS:
@@ -683,21 +827,24 @@ def rates_table(runs: Sequence[Run], labels: Sequence[str]) -> list[str]:
         for rate, label in OUTCOME_RATES:
             cells = []
             for run in runs:
-                block = run.summary.get(view)
-                cells.append(_pct_ci(block[rate], block["n"], run.records[view], rate)
-                             if block else "—")
+                mine = _measured(run, adjudicated).get(view)
+                cells.append(_pct_ci(sum(1 for r in mine if r["score"]["outcome"] == rate),
+                                     len(mine), mine, rate) if mine else "—")
             lines.append(f"| {VIEW_LABELS[view]} | {label} | " + " | ".join(cells) + " |")
     return lines
 
 
-def differences_table(runs: Sequence[Run], labels: Sequence[str]) -> list[str]:
+def differences_table(runs: Sequence[Run], labels: Sequence[str], adjudicated: bool = False
+                      ) -> list[str]:
     lines = ["| Comparison | Rate | " + " | ".join(labels) + " |",
              "|---|---|" + "---:|" * len(runs)]
     for view, base in COMPARISONS:
         for rate, label in COMPARED_RATES:
-            cells = [_points(paired_difference(run.records[view], run.records[base], rate))
-                     if run.records.get(view) and run.records.get(base) else "—"
-                     for run in runs]
+            cells = []
+            for run in runs:
+                mine = _measured(run, adjudicated)
+                cells.append(_points(paired_difference(mine[view], mine[base], rate))
+                             if mine.get(view) and mine.get(base) else "—")
             lines.append(f"| {_short(view)} − {_short(base)} | {label} | "
                          + " | ".join(cells) + " |")
     return lines
@@ -714,10 +861,29 @@ COMPARISON_NOTE = (
     "not such a test.")
 
 
-def render_comparison(named: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
+def scoring_line(runs: Sequence[Run], labels: Sequence[str]) -> tuple[bool, str]:
+    """Whether the tables use adjudicated rates (only when every run's adjudication is
+    complete), and the sentence that says which they use."""
+    states = [adjudication_state(run.adjudication) for run in runs]
+    if all(state == "complete" for state in states):
+        return True, ("Rates and differences are **adjudicated**: every run's adjudication is "
+                      "complete.")
+    groups: dict[str, list[int]] = {}
+    for i, state in enumerate(states, 1):
+        groups.setdefault(state.split(" ")[0], []).append(i)
+    named = "; ".join(f"{state} in {_runs_text(numbers, labels)}"
+                      for state, numbers in groups.items())
+    return False, ("Rates and differences are **automatic**: adjudicated rates are used only "
+                   f"when every run's adjudication is complete (adjudication: {named}).")
+
+
+def render_comparison(named: Sequence[tuple[str, Mapping[str, Any]]],
+                      adjudications: Sequence[Adjudicated | None] | None = None) -> str:
     """Several result files, one model each, side by side. Runs that did not measure the same
     thing are still shown, under a banner that says how they differ."""
-    runs = [Run(name, results) for name, results in named]
+    found = list(adjudications) if adjudications is not None else [None] * len(named)
+    runs = [Run(name, results, adjudication)
+            for (name, results), adjudication in zip(named, found, strict=True)]
     labels = run_labels(runs)
     lines = ["# Wrong-number benchmark: model comparison", ""]
     mock = [i for i, run in enumerate(runs, 1) if is_dry_run(run.meta)]
@@ -736,10 +902,11 @@ def render_comparison(named: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
                   "difference between their columns can come from that and not from the "
                   "model. They differ in:", ">",
                   *(f"> - {problem}" for problem in problems), ""]
-    lines += ["## Runs", "", *runs_table(runs), "",
-              "## Rates", "", *rates_table(runs, labels), "",
+    adjudicated, which = scoring_line(runs, labels)
+    lines += ["## Runs", "", *runs_table(runs), "", which, "",
+              "## Rates", "", *rates_table(runs, labels, adjudicated), "",
               "## Differences against A (same questions)", "",
-              *differences_table(runs, labels), "", COMPARISON_NOTE, "",
+              *differences_table(runs, labels, adjudicated), "", COMPARISON_NOTE, "",
               "Each run in full: `uv run python -m bench.report <file>`. Definitions, question "
               "set and threats to validity: `bench/README.md`."]
     return "\n".join(lines)
@@ -752,10 +919,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="a result JSON file from bench.run; several (one per model) "
                              "render a side-by-side comparison")
     parser.add_argument("--out", default=None, help="write the markdown here")
+    parser.add_argument("--adjudications", default=str(ADJUDICATIONS),
+                        help="the directory of verdict files (default bench/adjudications)")
     args = parser.parse_args(argv)
     loaded = [(Path(path).name, json.loads(Path(path).read_text(encoding="utf-8")))
               for path in args.result]
-    text = render(loaded[0][1]) if len(loaded) == 1 else render_comparison(loaded)
+    found = [load(results, Path(args.adjudications)) for _, results in loaded]
+    text = (render(loaded[0][1], found[0]) if len(loaded) == 1
+            else render_comparison(loaded, found))
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")
     else:

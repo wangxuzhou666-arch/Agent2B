@@ -19,6 +19,9 @@ uv run python -m bench.adjudicate export bench/results/<file>.json [more.json] -
 # the decisions the click-through page handed back
 uv run python -m bench.adjudicate import <verdicts.json> --queue <queue.json>
 #   --dir DIR    where to write (default this directory); --replace  replace differing verdicts
+
+# the report then shows the adjudicated numbers beside the automatic ones
+uv run python -m bench.report bench/results/<file>.json [--adjudications DIR]
 ```
 
 Export refuses a file that stores no evidence, was scored by another scorer version, is on
@@ -27,6 +30,7 @@ another question set, or whose stored scores its evidence does not give back; in
 the system fell back), dry runs and runs whose evidence was replayed are exported and marked:
 `runs[].degraded`, `runs[].dry_run`, `runs[].evidence`, on every item `run_degraded`,
 `dry_run` and `evidence`, and on each answer whose own call failed `call_failed` (also a flag).
+The report of a degraded or dry run carries its banner whatever the verdicts say.
 
 ## What is queued, and how one decision covers several answers
 
@@ -147,3 +151,15 @@ Importing again what is already there changes nothing. A different outcome or no
 answer that has a verdict is an error unless `--replace`. The report ignores, and counts in a
 warning, a line whose answer hash no longer matches the result file, a line for an answer the
 file does not hold, and a line whose outcome no answer to that question can have.
+
+## In the report
+
+With a verdict file: a coverage line (failures, flagged, sampled and companion answers judged,
+out of how many; how many answers keep their automatic outcome), the five outcomes automatic and
+adjudicated side by side (same intervals), a movement table (automatic to adjudicated outcome
+per view), the false-pass estimate from the sampled answers with its interval, and the
+differences against A on the adjudicated outcomes. Unjudged answers keep their automatic outcome
+in the adjudicated rows. Without one, one line says so. The header line `Adjudication:` reads
+none, partial (judged of queued answers) or complete. A comparison of several runs has an
+Adjudication column and uses adjudicated rates only when every run is complete, and says which
+it used.

@@ -5,6 +5,7 @@ run (two repeats, so identical answers collapse across them)."""
 import copy
 import json
 import re
+from collections import Counter
 
 import pytest
 from bench.adjudicate import (
@@ -16,6 +17,7 @@ from bench.adjudicate import (
     table_of,
 )
 from bench.evidence import evidence_of, record_key, resolve, view_of
+from bench.report import render, render_comparison
 from bench.run import RunConfig, run_benchmark
 from bench.score import score
 from bench.verdicts import (
@@ -28,6 +30,7 @@ from bench.verdicts import (
     run_id,
     select,
     verdict_path,
+    with_outcome,
 )
 
 NOW = "2026-11-29T00:00:00+00:00"
@@ -618,6 +621,143 @@ def test_adjudication_can_stop_halfway_and_continue(run, queue, tmp_path):
     assert again["counts"]["pending_decisions"] < again["counts"]["decisions"]
     import_verdicts(submission(queue, decisions[half:]), queue, tmp_path)
     assert adjudicated(run, lines_of(tmp_path, queue)).state == "complete"
+
+
+# ---------------------------------------------------------------- the report
+
+
+def judged(run, queue, tmp_path, decisions, batches=()):
+    import_verdicts(submission(queue, decisions, batches), queue, tmp_path)
+    return adjudicated(run, lines_of(tmp_path, queue))
+
+
+def test_without_verdicts_the_report_says_so_in_one_line(run):
+    text = render(run, adjudicated(run, None))
+    assert f"No verdict file for run `{run_id(run['meta'])}`" in text
+    assert "- Adjudication: none" in text and "### Movement" not in text
+    assert render(run) == text
+
+
+def test_with_verdicts_the_report_shows_both_columns_and_the_movement(run, queue, tmp_path):
+    failure = next(i for i in queue["items"] if i["family"] == "AC" and i["primary"] ==
+                   "failure" and i["answerable"])
+    applied = judged(run, queue, tmp_path, [{"id": failure["id"], "outcome": "correct"}])
+    text = render(run, applied)
+    moved = Counter((c["view"], c["auto_outcome"]) for c in failure["copies"])
+    assert "| automatic |" in text and "| adjudicated |" in text
+    assert re.search(r"- Adjudication: partial \(\d+ of \d+\)", text)
+    assert f"Judged by hand: {sum(moved.values())} of " in text
+    for (view, auto), count in moved.items():
+        assert f"| {view} | {auto} | correct | {count} |" in text
+    automatic = sum(1 for r in run["records"] if r["view"] == "A" and r["score"]["correct"])
+    a_moved = sum(n for (view, _), n in moved.items() if view == "A")
+    n = sum(1 for r in run["records"] if r["view"] == "A")
+    rows = [line for line in text.splitlines() if line.startswith("|  | adjudicated |")]
+    assert f"{100 * (automatic + a_moved) / n:.1f}%" in rows[0]
+    assert "### Differences against A, adjudicated" in text
+    assert "No sampled pass has been judged yet" in text
+
+
+def test_the_false_pass_estimate_reads_the_sampled_answers(run, queue, tmp_path):
+    sample = [i for i in queue["items"] if i["primary"] == "sample"]
+    decisions = [{"id": sample[0]["id"], "outcome": "wrong_number"}]
+    decisions += [{"id": i["id"], "outcome": "correct"} for i in sample[1:]]
+    # a judged failure is not part of the estimate
+    failure = next(i for i in queue["items"] if i["primary"] == "failure" and not i["batch"])
+    decisions.append({"id": failure["id"], "outcome": failure["allowed_verdicts"][1]})
+    applied = judged(run, queue, tmp_path, decisions)
+    answers = sum(len(i["copies"]) for i in sample)
+    wrong = len(sample[0]["copies"])
+    assert len(applied.sample) == answers
+    text = render(run, applied)
+    row = next(line for line in text.splitlines() if line.startswith("| **all views** |"))
+    assert row.startswith(f"| **all views** | {answers} | {wrong} | "
+                          f"{100 * wrong / answers:.1f}% [")
+    assert f"{applied.coverage['sample'][0]} of {applied.coverage['sample'][1]} sampled" in text
+
+
+def test_a_verdict_whose_answer_changed_is_ignored_with_a_warning(run, queue, tmp_path,
+                                                                  by_id):
+    item = next(i for i in queue["items"] if i["family"] == "AC" and i["primary"] == "failure"
+                and i["answerable"])
+    import_verdicts(submission(queue, [{"id": item["id"], "outcome": "correct"}]), queue,
+                    tmp_path)
+    copy0 = item["copies"][0]
+    key = (copy0["view"], item["item_id"], copy0["repeat"])
+    original = next(r for r in run["records"] if record_key(r) == key)
+    changed = rescored(run, by_id, key, answer=original["answer"] + " Thanks.")
+    applied = adjudicated(changed, lines_of(tmp_path, queue))
+    assert applied.stale == 1 and key not in applied.used
+    record = next(r for r in applied.records if record_key(r) == key)
+    assert record["score"]["outcome"] == next(
+        r for r in changed["records"] if record_key(r) == key)["score"]["outcome"]
+    assert "1 whose answer no longer matches the file" in render(changed, applied)
+
+
+def test_a_line_for_another_answer_or_outcome_is_ignored(run, queue, tmp_path):
+    item = answerable_item(queue)
+    import_verdicts(submission(queue, [{"id": item["id"], "outcome": "correct"}]), queue,
+                    tmp_path)
+    lines = lines_of(tmp_path, queue)
+    foreign = {**lines[0], "repeat": 9}
+    elsewhere = {**lines[0], "run_id": "20260101T000000-mock-other"}
+    impossible = {**lines[0], "outcome": "answered"}
+    applied = adjudicated(run, [foreign, elsewhere, impossible])
+    assert (applied.unknown, applied.invalid, applied.state) == (2, 1, "none")
+    text = render(run, applied)
+    assert "3 verdict line(s) ignored" in text and "holds no verdict that applies" in text
+    twice = adjudicated(run, [lines[0], {**lines[0], "outcome": "wrong_number"}])
+    assert twice.duplicate == 1 and twice.used[record_key_of(lines[0])]["outcome"] == (
+        "wrong_number")
+    assert "1 repeating an answer an earlier line decided" in render(run, twice)
+
+
+def record_key_of(line):
+    return line["view"], line["item_id"], line["repeat"]
+
+
+def test_an_adjudicated_record_reads_as_its_verdict_in_every_rate(run):
+    record = next(r for r in run["records"] if r["score"]["correct"])
+    moved = with_outcome(record, "wrong_number")["score"]
+    assert (moved["outcome"], moved["correct"], moved["wrong_number"]) == (
+        "wrong_number", False, True)
+    back = with_outcome({**record, "score": moved}, "correct")["score"]
+    assert (back["correct"], back["wrong_number"]) == (True, False)
+
+
+def complete(results, tmp_path, outcome="correct"):
+    queue = export([("run.json", results)], verdicts=None, now=NOW)
+    import_verdicts(submission(queue, every_verdict(queue, outcome)), queue, tmp_path)
+    return adjudicated(results, read_lines(verdict_path(tmp_path, run_id(results["meta"]))))
+
+
+def test_the_comparison_uses_adjudicated_rates_only_when_every_run_is_complete(run, tmp_path):
+    other = other_run(run)
+    full, also = complete(run, tmp_path), complete(other, tmp_path)
+    assert (full.state, also.state) == ("complete", "complete")
+    named = [("one.json", run), ("two.json", other)]
+    both = render_comparison(named, [full, also])
+    assert "**adjudicated**: every run's adjudication is complete" in both
+    correct_a = next(line for line in both.splitlines()
+                     if line.startswith("| A  baseline agent | Correct |"))
+    assert correct_a.count("100.0%") == 2
+    first = queue_of(run)["items"][0]
+    halfway = adjudicated(other, [line for line in read_lines(verdict_path(
+        tmp_path, run_id(other["meta"]))) if line["queue_item"] != first["id"].replace(
+            run_id(run["meta"]), run_id(other["meta"]))])
+    assert halfway.state == "partial"
+    mixed = render_comparison(named, [full, halfway])
+    assert "**automatic**" in mixed and "complete in run 1" in mixed
+    assert "partial in run 2" in mixed
+    assert re.search(r"\| complete \|\n.*\| partial \(\d+ of \d+\) \|", mixed)
+    automatic = render_comparison(named, [full, adjudicated(other, None)])
+    assert "none in run 2" in automatic
+    assert next(line for line in automatic.splitlines()
+                if line.startswith("| A  baseline agent | Correct |")).count("100.0%") < 2
+
+
+def queue_of(results):
+    return export([("run.json", results)], verdicts=None, now=NOW)
 
 
 # ---------------------------------------------------------------- the commands
