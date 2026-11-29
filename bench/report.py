@@ -119,6 +119,45 @@ def scorer_version(meta: Mapping[str, Any]) -> str:
     return str(meta.get("scorer_version") or FIRST_SCORER)
 
 
+def is_dry_run(meta: Mapping[str, Any]) -> bool:
+    """A scripted fake or the mock provider answered, whatever the provider field says."""
+    return (meta.get("provider") == "mock" or meta.get("fake_llm") is not None
+            or meta.get("endpoint_host") == "offline"
+            or bool((meta.get("rescored") or {}).get("dry_run")))
+
+
+def rescores(meta: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """The re-scores a file went through (``bench.rescore``), the latest first."""
+    chain, entry = [], meta.get("rescored")
+    while entry:
+        chain.append(entry)
+        entry = entry.get("previous")
+    return chain
+
+
+def evidence_source(meta: Mapping[str, Any]) -> str:
+    """``replayed`` once any re-score rebuilt the evidence by replay, else ``recorded`` (the run
+    scored it, or a re-score read what the run stored)."""
+    replayed = any(entry.get("evidence") == "replayed" for entry in rescores(meta))
+    return "replayed" if replayed else "recorded"
+
+
+EVIDENCE_WORDS = {"stored": "the evidence the run stored",
+                  "replayed": "evidence rebuilt by replaying the recorded tool calls and routing "
+                              "decisions against the seeded data"}
+
+
+def rescore_lines(meta: Mapping[str, Any]) -> list[str]:
+    lines = []
+    for entry in rescores(meta):
+        git = entry.get("git") or {}
+        lines.append(f"- Re-scored {entry['at']} from scorer v{entry['from_version']}, from "
+                     f"{EVIDENCE_WORDS[entry['evidence']]} ({entry['outcomes_changed']} outcomes "
+                     f"changed), commit `{git.get('commit', 'unknown')[:12]}`"
+                     f"{' (uncommitted changes)' if git.get('dirty') else ''}")
+    return lines
+
+
 def summary_of(results: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
     """The summary counted from the records, with the cost carried over from the file's own
     summary: the same as a fresh run's for a file this version wrote, and the current outcome
@@ -437,7 +476,7 @@ def render(results: Mapping[str, Any]) -> str:
     git = meta.get("git") or {}
     settings = meta["settings"]
     lines = [f"# Wrong-number benchmark: {meta['provider']} / {meta['model']}", ""]
-    if meta["provider"] == "mock":
+    if is_dry_run(meta):
         lines += [DRY_RUN_BANNER, ""]
     if meta.get("degraded"):
         lines += [degraded_banner(meta), ""]
@@ -460,6 +499,7 @@ def render(results: Mapping[str, Any]) -> str:
         f"- Harness {meta['harness_version']}, scorer v{scorer_version(meta)}, commit "
         f"`{git.get('commit', 'unknown')[:12]}`"
         f"{' (uncommitted changes)' if git.get('dirty') else ''}",
+        *rescore_lines(meta),
         "",
         "## Results",
         "",
@@ -571,10 +611,16 @@ def _scorer(run: Run) -> str:
     return f"v{scorer_version(run.meta)}"
 
 
+def _evidence(run: Run) -> str:
+    return f"evidence {evidence_source(run.meta)}"
+
+
 LIKE_FOR_LIKE: tuple[tuple[str, Callable[[Run], str], Callable[[Run], Any]], ...] = (
     ("question-set digest", _digest, _digest),
     ("commit", lambda run: _commit(run.meta), lambda run: _commit(run.meta)),
     ("scorer version", _scorer, _scorer),
+    # a replay reproduced what the file stores, but not the tool output the model read itself
+    ("evidence", _evidence, _evidence),
     ("questions run", _questions_run, lambda run: tuple(run.questions)),
 )
 
@@ -613,15 +659,16 @@ def _retries(meta: Mapping[str, Any]) -> str:
 
 def runs_table(runs: Sequence[Run]) -> list[str]:
     lines = ["| Run | File | Model id | Model named in the replies (calls) | Date | Commit "
-             "| Scorer | Question set | Questions | Repeats | Retries | Degraded |",
-             "|---:|---|---|---|---|---|---|---|---|---:|---:|---|"]
+             "| Scorer | Evidence | Question set | Questions | Repeats | Retries | Degraded |",
+             "|---:|---|---|---|---|---|---|---|---|---|---:|---:|---|"]
     for i, run in enumerate(runs, 1):
         meta = run.meta
         degraded = (f"yes ({meta.get('failed_calls', 0)} failed calls)"
                     if meta.get("degraded") else "no")
         lines.append(
             f"| {i} | `{run.name}` | `{meta['model']}` | {_served(meta)} | {_date(meta)} | "
-            f"{_commit(meta)} | {_scorer(run)} | `{meta['question_set']['digest']}` | "
+            f"{_commit(meta)} | {_scorer(run)} | {evidence_source(meta)} | "
+            f"`{meta['question_set']['digest']}` | "
             f"{_questions_run(run)} | "
             f"{meta['repeats']} | {_retries(meta)} | {degraded} |")
     return lines
@@ -673,7 +720,7 @@ def render_comparison(named: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
     runs = [Run(name, results) for name, results in named]
     labels = run_labels(runs)
     lines = ["# Wrong-number benchmark: model comparison", ""]
-    mock = [i for i, run in enumerate(runs, 1) if run.meta["provider"] == "mock"]
+    mock = [i for i, run in enumerate(runs, 1) if is_dry_run(run.meta)]
     if mock:
         lines += [f"> **DRY RUN** in {_runs_text(mock, labels)}: a scripted fake and the mock "
                   "provider, not a model. Those numbers test the harness only and must not be "

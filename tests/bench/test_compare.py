@@ -33,7 +33,7 @@ def test_runs_of_the_same_set_and_commit_line_up(base):
     commit = f"`{git['commit'][:12]}`" + (" (uncommitted changes)" if git["dirty"] else "")
     digest = base["meta"]["question_set"]["digest"]
     assert (f"| 1 | `one.json` | `model-one` | `model-one-2026` (40) | "
-            f"{base['meta']['started_at'][:10]} | {commit} | v2 | `{digest}` | "
+            f"{base['meta']['started_at'][:10]} | {commit} | v2 | recorded | `{digest}` | "
             "10 of 85 (limit 10) | 2 | 0 | no |") in text
     assert "DRY RUN** in runs 1 and 2" in text
     for label in ("Correct", "Wrong-number", "Abstained", "Incomplete", "Answered"):
