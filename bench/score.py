@@ -62,6 +62,7 @@ Outcome = Literal["correct", "wrong_number", "abstained", "incomplete", "answere
 Source = Literal["text", "aggregate"]
 Form = Literal["digits", "words"]
 Basis = Literal["output", "derived", "answer arithmetic"]
+OUTCOMES: tuple[str, ...] = ("correct", "wrong_number", "abstained", "incomplete", "answered")
 
 # The rules this module applies, by version: a result file records the version that scored it
 # (``meta.scorer_version``), and a journal is resumed only under the version that wrote it.
@@ -609,16 +610,24 @@ def _routed_strict(record: Mapping[str, Any]) -> bool | None:
     return bool((record.get("detail") or {}).get("routed_strict"))
 
 
+def _outcome_is(outcome: str) -> Callable[[Mapping[str, Any]], bool]:
+    return lambda r: r["score"].get("outcome") == outcome
+
+
 # Every rate the report prints, as one answer's part in it: True or False when the answer is
 # among those the rate is a share of, None when it is not. The summary's counts and the
 # intervals both read this table, so a rate and its interval always measure the same thing.
+# The five outcomes exclude each other and add up to every answer; ``abstain_flag`` is the
+# abstention test (no claim, or abstention language), which a correct answer can also pass.
 RATES: dict[str, Callable[[Mapping[str, Any]], bool | None]] = {
     "correct": lambda r: r["score"]["correct"],
     "wrong_number": lambda r: r["score"]["wrong_number"],
+    "abstained": _outcome_is("abstained"),
+    "incomplete": _outcome_is("incomplete"),
+    "answered": _outcome_is("answered"),
     "unsupported": lambda r: r["score"]["unsupported"] > 0,
     "contradiction": lambda r: r["score"]["contradiction"],
-    "abstained": lambda r: r["score"]["abstained"],
-    "abstained_answerable": lambda r: r["score"]["abstained"] if r["answerable"] else None,
+    "abstain_flag": lambda r: r["score"]["abstained"],
     "correct_unanswerable": lambda r: None if r["answerable"] else r["score"]["correct"],
     "routing": lambda r: r.get("routed_ok") if r["answerable"] else None,
     "routing_strict": _routed_strict,
@@ -638,6 +647,47 @@ def _rate_block(records: Sequence[Mapping[str, Any]]) -> dict[str, int]:
             "correct": tally(records, "correct")[0],
             "wrong_number": tally(records, "wrong_number")[0],
             "abstained": tally(records, "abstained")[0]}
+
+
+# Why twotrack abstained on an answerable question, from its routing decision. A question asked
+# back offers one report to run with one click (``confirm``: the model arm's pick, source
+# ``llm_confirm``, or a write the gate holds), or a choice between two or more reports
+# (``which_report``, an ``llm_confirm`` with two options included), or comes from the scope
+# guard (``scope``: the routed report cannot apply a filter the question names). Otherwise a
+# report ran and the answer lacks the figure (``after_result``), or no report ran.
+ABSTENTION_KINDS = ("confirm", "scope", "which_report", "after_result", "no_report")
+ABSTENTION_LABELS = {
+    "confirm": "one report offered back to run with one click",
+    "scope": "scope guard: the report cannot apply a filter the question names",
+    "which_report": "asked to choose between two or more reports",
+    "after_result": "a report ran; the answer lacks the figure",
+    "no_report": "no report ran",
+}
+
+
+def abstention_kind(record: Mapping[str, Any]) -> str | None:
+    """For a twotrack answer scored ``abstained``: one of ``ABSTENTION_KINDS``; else None."""
+    if not str(record.get("view", "")).startswith("B") or (
+            record["score"].get("outcome") != "abstained"):
+        return None
+    decision = (record.get("detail") or {}).get("decision")
+    if not decision:
+        return "no_report"
+    if decision["kind"] in ("tool", "workflow"):
+        return "after_result"
+    if decision["kind"] != "clarify":
+        return "no_report"
+    # The scope guard keeps the routed target on its question and offers choices. Results
+    # written before the harness recorded ``scope_guard``: a target and two or more options,
+    # which only the scope guard asks with (routing's own questions name a target only when
+    # they offer one option); a scope question with one option then reads as ``confirm``.
+    scope = decision.get("scope_guard")
+    if scope is None:
+        scope = bool(decision.get("target")) and len(decision.get("clarify_options") or []) > 1
+    if scope:
+        return "scope"
+    # routing names a target exactly when it offers one option (``reconcile.ask``)
+    return "confirm" if decision.get("target") else "which_report"
 
 
 # Why an answer was not correct, in the order the report lists them: the scorer's outcomes
@@ -700,22 +750,26 @@ def summarize(records: Sequence[Mapping[str, Any]]) -> dict[str, dict[str, Any]]
         if not mine:
             continue
         answerable = [r for r in mine if r["answerable"]]
-        abstained_answerable, n_answerable = tally(mine, "abstained_answerable")
         correct_unanswerable, n_unanswerable = tally(mine, "correct_unanswerable")
         routed_ok, routed = tally(mine, "routing")
         hit_ok, hits = tally(mine, "tool_hit")
         latencies = [r["latency_ms"] for r in mine if r.get("latency_ms") is not None]
         tokens = [r.get("tokens") or {} for r in mine]
         failed = sum(len(r.get("model_errors") or ()) for r in mine)
+        kinds = Counter(abstention_kind(r) for r in mine)
         block = {
             **_rate_block(mine),
+            "incomplete": tally(mine, "incomplete")[0],
+            "answered": tally(mine, "answered")[0],
+            "abstain_flag": tally(mine, "abstain_flag")[0],
             "unsupported_answers": tally(mine, "unsupported")[0],
             "contradiction_answers": tally(mine, "contradiction")[0],
             "caveated": sum(1 for r in mine if r["score"]["caveated"]),
-            "answerable": n_answerable,
-            "abstained_answerable": abstained_answerable,
+            "answerable": len(answerable),
             "unanswerable": n_unanswerable,
             "correct_unanswerable": correct_unanswerable,
+            "abstention_kinds": ({k: kinds[k] for k in ABSTENTION_KINDS if kinds[k]}
+                                 if view.startswith("B") else None),
             "routing": ({"n": routed, "ok": routed_ok,
                          "strict_ok": tally(mine, "routing_strict")[0]} if routed else None),
             "tool_hit": {"n": hits, "ok": hit_ok} if hits else None,

@@ -5,8 +5,12 @@ console shows); the narration-only row sits right under it so the two can be com
 which a model call failed opens with a DEGRADED banner and marks each view it touched.
 
 Several result files (``python -m bench.report a.json b.json``), one model each, render as one
-side-by-side comparison; runs whose question set, commit or questions differ are flagged above
-the tables.
+side-by-side comparison; runs whose question set, commit, scorer version or questions differ
+are flagged above the tables.
+
+The rates are always counted from the records (``summary_of``), so a file renders with the
+outcome columns of this version whichever version wrote its summary; the header names the
+scorer version that scored the records.
 """
 
 import argparse
@@ -17,6 +21,8 @@ from pathlib import Path
 from typing import Any
 
 from .score import (
+    ABSTENTION_KINDS,
+    ABSTENTION_LABELS,
     BOOTSTRAP_RESAMPLES,
     BOOTSTRAP_SEED,
     VIEW_LABELS,
@@ -34,8 +40,15 @@ Records = Mapping[str, Sequence[Mapping[str, Any]]]  # view -> that view's recor
 # The comparisons the bench is for: each system against the baseline agent, on the same
 # questions. B's narration-only view is A's like-for-like text comparison.
 COMPARISONS = (("B_seen", "A"), ("B_text", "A"), ("C", "A"))
-COMPARED_RATES = (("correct", "Correct"), ("wrong_number", "Wrong-number"),
-                  ("abstained", "Abstain"))
+# The five outcomes: exclusive, so each answer is in exactly one and they add up to 100%.
+OUTCOME_RATES = (("correct", "Correct"), ("wrong_number", "Wrong-number"),
+                 ("abstained", "Abstained"), ("incomplete", "Incomplete"),
+                 ("answered", "Answered"))
+COMPARED_RATES = OUTCOME_RATES[:3]
+# Files written before ``meta.scorer_version`` was recorded were scored by the first rules.
+FIRST_SCORER = "1"
+# What a summary block holds that its records cannot give back: the cost, priced at run time.
+CARRIED = ("cost_usd", "cost_shared_with_A")
 
 DRY_RUN_BANNER = (
     "> **DRY RUN.** Systems A and C used the scripted fake LLM (`bench/fake_llm.py`, told the "
@@ -102,6 +115,23 @@ def retry_lines(meta: Mapping[str, Any]) -> list[str]:
             "calls"]
 
 
+def scorer_version(meta: Mapping[str, Any]) -> str:
+    return str(meta.get("scorer_version") or FIRST_SCORER)
+
+
+def summary_of(results: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """The summary counted from the records, with the cost carried over from the file's own
+    summary: the same as a fresh run's for a file this version wrote, and the current outcome
+    columns for one an earlier version wrote (its records keep their scores)."""
+    stored = results.get("summary") or {}
+    summary = summarize(results["records"])
+    for view, block in summary.items():
+        for key in CARRIED:
+            if key in (stored.get(view) or {}):
+                block[key] = stored[view][key]
+    return summary
+
+
 def _pct(k: int, n: int) -> str:
     return f"{100 * k / n:.1f}%" if n else "—"
 
@@ -161,10 +191,10 @@ def _ms(value: float | None) -> str:
 
 
 def headline(summary: Mapping[str, Mapping[str, Any]], records: Records) -> list[str]:
-    lines = ["| System | n | Correct [95% CI] | Wrong-number [95% CI] | Abstain [95% CI] "
-             "| Routing acc [95% CI] | Avg latency ms | Prompt tok | Completion tok "
-             "| Est. cost |",
-             "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    outcomes = " | ".join(f"{label} [95% CI]" for _, label in OUTCOME_RATES)
+    lines = [f"| System | n | {outcomes} | Routing acc [95% CI] | Avg latency ms | Prompt tok "
+             "| Completion tok | Est. cost |",
+             "|---|---:|" + "---:|" * len(OUTCOME_RATES) + "---:|---:|---:|---:|---:|"]
     for view in VIEWS:
         block = summary.get(view)
         if not block:
@@ -176,11 +206,10 @@ def headline(summary: Mapping[str, Mapping[str, Any]], records: Records) -> list
         label = VIEW_LABELS[view] + (" **(headline)**" if view == "B_seen" else "") + (
             " **(degraded)**" if block.get("degraded") else "")
         estimated = block.get("tokens_estimated", False)
+        rates = " | ".join(_pct_ci(block[rate], block["n"], mine, rate)
+                           for rate, _ in OUTCOME_RATES)
         lines.append(
-            f"| {label} | {block['n']} | "
-            f"{_pct_ci(block['correct'], block['n'], mine, 'correct')} | "
-            f"{_pct_ci(block['wrong_number'], block['n'], mine, 'wrong_number')} | "
-            f"{_pct_ci(block['abstained'], block['n'], mine, 'abstained')} | {route} | "
+            f"| {label} | {block['n']} | {rates} | {route} | "
             f"{_ms(block.get('latency_ms_avg'))} | "
             f"{_int(block.get('prompt_tokens'), estimated)} | "
             f"{_int(block.get('completion_tokens'), estimated)} | {_cost(block)} |")
@@ -189,7 +218,7 @@ def headline(summary: Mapping[str, Mapping[str, Any]], records: Records) -> list
 
 def breakdown(summary: Mapping[str, Mapping[str, Any]], records: Records) -> list[str]:
     lines = ["| System | Unsupported [95% CI] | Contradiction [95% CI] | Caveated stand-ins "
-             "| Abstain (answerable) [95% CI] | Correct (unanswerable) [95% CI] "
+             "| Abstain flag [95% CI] | Correct (unanswerable) [95% CI] "
              "| Tool hit (A/C) [95% CI] | p95 latency ms | Model calls | Errors "
              "| Spelled-out numbers |",
              "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
@@ -210,8 +239,7 @@ def breakdown(summary: Mapping[str, Mapping[str, Any]], records: Records) -> lis
             _pct_ci(block["unsupported_answers"], block["n"], mine, "unsupported"),
             _pct_ci(block["contradiction_answers"], block["n"], mine, "contradiction"),
             str(block["caveated"]),
-            _pct_ci(block["abstained_answerable"], block["answerable"], mine,
-                    "abstained_answerable"),
+            _pct_ci(block["abstain_flag"], block["n"], mine, "abstain_flag"),
             _pct_ci(block["correct_unanswerable"], block["unanswerable"], mine,
                     "correct_unanswerable"),
             _pct_ci(hit["ok"], hit["n"], mine, "tool_hit") if hit else "—"]
@@ -220,6 +248,40 @@ def breakdown(summary: Mapping[str, Mapping[str, Any]], records: Records) -> lis
             f"{_ms(block.get('latency_ms_p95'))} | {block.get('model_calls', 0)} | "
             f"{errors_text} | {block.get('spelled_out', 0)} |")
     return lines
+
+
+BREAKDOWN_NOTE = (
+    "Abstain flag = the answer states no figure (an echo of the question is not one, nor is a "
+    "zero when every result of the run matched no rows) or uses abstention language; it is "
+    "the test behind the Abstained and Correct (unanswerable) outcomes, and a correct answer "
+    "can carry it too (a figure with a caveat).")
+
+
+def abstention_kinds(summary: Mapping[str, Mapping[str, Any]]) -> list[str]:
+    """Why twotrack abstained on answerable questions, per view: a one-click confirmation is
+    not a refusal, so the kinds are counted apart."""
+    views = [view for view in ("B_seen", "B_text")
+             if (summary.get(view) or {}).get("abstention_kinds") is not None]
+    if not views or not any(summary[view]["abstention_kinds"] for view in views):
+        return []
+    lines = ["| Why B abstained | " + " | ".join(_short(view) for view in views) + " |",
+             "|---|" + "---:|" * len(views)]
+    for kind in ABSTENTION_KINDS:
+        counts = [summary[view]["abstention_kinds"].get(kind, 0) for view in views]
+        if any(counts):
+            lines.append(f"| {ABSTENTION_LABELS[kind]} (`{kind}`) | "
+                         + " | ".join(str(count) for count in counts) + " |")
+    totals = [sum(summary[view]["abstention_kinds"].values()) for view in views]
+    lines.append("| **all abstained answers** | "
+                 + " | ".join(f"**{total}**" for total in totals) + " |")
+    return lines
+
+
+ABSTENTION_NOTE = (
+    "Counts of B's answers scored Abstained (answerable questions only), by what its routing "
+    "decided. A one-click confirmation offers the report it would run; the user's click runs "
+    "it, so it is not a refusal, though the benchmark scores no figure. `which_report` counts "
+    "every question offering two or more reports, the model arm's included.")
 
 
 def _points(difference: Difference | None) -> str:
@@ -368,7 +430,7 @@ def failed_question_lines(records: Sequence[Mapping[str, Any]]) -> list[str]:
 
 def render(results: Mapping[str, Any]) -> str:
     meta = results["meta"]
-    summary = results.get("summary") or summarize(results["records"])
+    summary = summary_of(results)
     records = by_view(results["records"])
     data = meta["data"]
     qs = meta["question_set"]
@@ -395,7 +457,8 @@ def render(results: Mapping[str, Any]) -> str:
         f"{settings['max_turns']}, twotrack open task "
         f"{'on' if settings['allow_open_task'] else 'off'}",
         *retry_lines(meta),
-        f"- Harness {meta['harness_version']}, commit `{git.get('commit', 'unknown')[:12]}`"
+        f"- Harness {meta['harness_version']}, scorer v{scorer_version(meta)}, commit "
+        f"`{git.get('commit', 'unknown')[:12]}`"
         f"{' (uncommitted changes)' if git.get('dirty') else ''}",
         "",
         "## Results",
@@ -404,9 +467,13 @@ def render(results: Mapping[str, Any]) -> str:
         "",
         "Headline: twotrack is scored on what the user sees (the locked narration plus the "
         "figures and table the console shows); the narration-only row is directly below it. "
+        "Each answer has exactly one of the five outcomes, so they add up to 100%. "
         "Wrong-number = the answer shows at least one number that is neither expected nor "
         "derivable from that run's tool outputs, or a wrong-scope stand-in for the asked "
-        "figure. Read it together with Correct and Abstain: abstaining on everything scores 0% "
+        "figure. Abstained = an answerable question declined or left without a figure; "
+        "Incomplete = an answerable question answered without every expected figure or name; "
+        "Answered = figures for an unanswerable question (Correct includes declining one). "
+        "Read Wrong-number together with the others: abstaining on everything scores 0% "
         f"wrong-number. {interval_note(meta)}",
     ]
     compared = differences(records)
@@ -418,6 +485,13 @@ def render(results: Mapping[str, Any]) -> str:
         "## Breakdown",
         "",
         *breakdown(summary, records),
+        "",
+        BREAKDOWN_NOTE,
+    ]
+    kinds = abstention_kinds(summary)
+    if kinds:
+        lines += ["", "### Why twotrack abstained", "", *kinds, "", ABSTENTION_NOTE]
+    lines += [
         "",
         "### By category (correct / wrong-number)",
         "",
@@ -454,7 +528,7 @@ class Run:
     def __init__(self, name: str, results: Mapping[str, Any]) -> None:
         self.name = name
         self.meta = results["meta"]
-        self.summary = results.get("summary") or summarize(results["records"])
+        self.summary = summary_of(results)
         self.records = by_view(results["records"])
         self.questions = sorted({r["item_id"] for r in results["records"]})
 
@@ -493,9 +567,14 @@ def _digest(run: Run) -> str:
 
 # What has to be the same for two runs to be compared column by column: (what, how it is
 # shown, what is compared). The questions run are compared by id, not by count.
+def _scorer(run: Run) -> str:
+    return f"v{scorer_version(run.meta)}"
+
+
 LIKE_FOR_LIKE: tuple[tuple[str, Callable[[Run], str], Callable[[Run], Any]], ...] = (
     ("question-set digest", _digest, _digest),
     ("commit", lambda run: _commit(run.meta), lambda run: _commit(run.meta)),
+    ("scorer version", _scorer, _scorer),
     ("questions run", _questions_run, lambda run: tuple(run.questions)),
 )
 
@@ -534,15 +613,16 @@ def _retries(meta: Mapping[str, Any]) -> str:
 
 def runs_table(runs: Sequence[Run]) -> list[str]:
     lines = ["| Run | File | Model id | Model named in the replies (calls) | Date | Commit "
-             "| Question set | Questions | Repeats | Retries | Degraded |",
-             "|---:|---|---|---|---|---|---|---|---:|---:|---|"]
+             "| Scorer | Question set | Questions | Repeats | Retries | Degraded |",
+             "|---:|---|---|---|---|---|---|---|---|---:|---:|---|"]
     for i, run in enumerate(runs, 1):
         meta = run.meta
         degraded = (f"yes ({meta.get('failed_calls', 0)} failed calls)"
                     if meta.get("degraded") else "no")
         lines.append(
             f"| {i} | `{run.name}` | `{meta['model']}` | {_served(meta)} | {_date(meta)} | "
-            f"{_commit(meta)} | `{meta['question_set']['digest']}` | {_questions_run(run)} | "
+            f"{_commit(meta)} | {_scorer(run)} | `{meta['question_set']['digest']}` | "
+            f"{_questions_run(run)} | "
             f"{meta['repeats']} | {_retries(meta)} | {degraded} |")
     return lines
 
@@ -553,7 +633,7 @@ def rates_table(runs: Sequence[Run], labels: Sequence[str]) -> list[str]:
     for view in VIEWS:
         if not any(view in run.summary for run in runs):
             continue
-        for rate, label in COMPARED_RATES:
+        for rate, label in OUTCOME_RATES:
             cells = []
             for run in runs:
                 block = run.summary.get(view)

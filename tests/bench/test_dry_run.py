@@ -108,8 +108,23 @@ def test_report_renders_every_section(append_run, mock_run):
     text = render(results)
     assert "DRY RUN" in text and "| System |" in text and "A  baseline agent" in text
     assert "C  baseline + numeric lock" in text and "### By category" in text
+    assert ("| System | n | Correct [95% CI] | Wrong-number [95% CI] | Abstained [95% CI] "
+            "| Incomplete [95% CI] | Answered [95% CI] | Routing acc") in text
+    assert "| Abstain flag [95% CI] |" in text and ", scorer v2, commit " in text
+    assert "### Why twotrack abstained" not in text  # no B in this run
     text = render(mock_run)
     assert "**(headline)**" in text and "B  twotrack, narration only" in text
+    kinds = mock_run["summary"]["B_seen"]["abstention_kinds"]
+    assert kinds and sum(kinds.values()) == mock_run["summary"]["B_seen"]["abstained"]
+    assert "### Why twotrack abstained" in text
+    assert f"| **all abstained answers** | **{sum(kinds.values())}** |" in text
+
+
+def test_the_outcome_columns_of_each_view_add_up_to_its_answers(mock_run, append_run):
+    for results in (mock_run, append_run[1]):
+        for view, block in results["summary"].items():
+            outcomes = ("correct", "wrong_number", "abstained", "incomplete", "answered")
+            assert sum(block[o] for o in outcomes) == block["n"], view
 
 
 def test_result_files_hold_no_secret(tmp_path, monkeypatch):

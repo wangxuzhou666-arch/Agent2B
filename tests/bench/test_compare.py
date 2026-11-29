@@ -33,9 +33,39 @@ def test_runs_of_the_same_set_and_commit_line_up(base):
     commit = f"`{git['commit'][:12]}`" + (" (uncommitted changes)" if git["dirty"] else "")
     digest = base["meta"]["question_set"]["digest"]
     assert (f"| 1 | `one.json` | `model-one` | `model-one-2026` (40) | "
-            f"{base['meta']['started_at'][:10]} | {commit} | `{digest}` | 10 of 85 (limit 10) "
-            "| 2 | 0 | no |") in text
+            f"{base['meta']['started_at'][:10]} | {commit} | v2 | `{digest}` | "
+            "10 of 85 (limit 10) | 2 | 0 | no |") in text
     assert "DRY RUN** in runs 1 and 2" in text
+    for label in ("Correct", "Wrong-number", "Abstained", "Incomplete", "Answered"):
+        assert f"| A  baseline agent | {label} |" in text
+
+
+def scored_by_the_first_rules(results, model):
+    """A file as scorer v1 wrote it: no scorer version, and a summary without the outcome
+    counts v2 added (its records keep their scores)."""
+    old = as_model(results, model)
+    del old["meta"]["scorer_version"]
+    for block in old["summary"].values():
+        for key in ("incomplete", "answered", "abstain_flag", "abstention_kinds"):
+            block.pop(key, None)
+    return old
+
+
+def test_runs_scored_by_different_scorer_versions_are_flagged(base):
+    text = render_comparison([("one.json", as_model(base, "model-one")),
+                              ("two.json", scored_by_the_first_rules(base, "model-two"))])
+    banner, tables = text.split("## Runs")
+    assert "NOT LIKE FOR LIKE" in banner
+    assert "scorer version: v2 in run 1 (`model-one`); v1 in run 2 (`model-two`)" in banner
+    assert "| `two.json` |" in tables and "| v1 |" in tables
+    # the rates are counted from the records, so the older file has every outcome column
+    assert "| A  baseline agent | Incomplete |" in tables
+
+
+def test_the_same_scorer_version_is_not_flagged(base):
+    text = render_comparison([("one.json", scored_by_the_first_rules(base, "model-one")),
+                              ("two.json", scored_by_the_first_rules(base, "model-two"))])
+    assert "scorer version:" not in text and "NOT LIKE FOR LIKE" not in text
 
 
 def test_a_different_question_set_is_flagged_above_the_tables(base):

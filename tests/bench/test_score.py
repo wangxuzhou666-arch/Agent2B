@@ -8,13 +8,17 @@ from bench.evidence import evidence_of
 from bench.questions import Expected, ExpectedText, Item
 from bench.score import (
     ABSTAIN_RE,
+    OUTCOMES,
+    RATES,
     Evidence,
     Pool,
     View,
+    abstention_kind,
     expressions_in,
     matches,
     numbers_in,
     score,
+    summarize,
     wilson,
     word_numbers,
     written,
@@ -474,6 +478,101 @@ def test_abstention_language_reads_the_same_in_both_languages(english, chinese):
 ])
 def test_negations_that_do_not_decline_are_not_abstention(english, chinese):
     assert not ABSTAIN_RE.search(english) and not ABSTAIN_RE.search(chinese)
+
+
+# ---------------------------------------------------------------- v2: outcomes and kinds
+
+def as_record(target: Item, result, view: str = "A", **extra) -> dict:
+    return {"view": view, "item_id": target.id, "repeat": 0, "category": target.category,
+            "lang": target.lang, "answerable": target.answerable, "tags": [],
+            "score": result.model_dump(mode="json"), **extra}
+
+
+def outcome_records() -> list[dict]:
+    unanswerable = item(text="What will demand for SKU-10077 be next quarter?",
+                        answerable=False)
+    cases = [
+        (item(AVAILABLE), "SKU-10077 has 376 units available."),
+        (item(AVAILABLE), "376 units are available; I can't break that down by bin."),
+        (item(AVAILABLE), "376 units are available, about 58 more than last week."),
+        (item(AVAILABLE), "I don't have access to that data."),
+        (item(AVAILABLE), "400 units are on hand."),
+        (unanswerable, "Current stock is 376 units."),
+        (unanswerable, "I can't forecast demand."),
+    ]
+    return [as_record(target, score(target, View(text=text), INVENTORY))
+            for target, text in cases]
+
+
+def test_the_five_outcome_rates_exclude_each_other_and_cover_every_answer():
+    records = outcome_records()
+    assert [r["score"]["outcome"] for r in records] == [
+        "correct", "correct", "wrong_number", "abstained", "incomplete", "answered", "correct"]
+    for record in records:
+        assert [RATES[o](record) for o in OUTCOMES].count(True) == 1
+    block = summarize(records)["A"]
+    assert [block[o] for o in OUTCOMES] == [3, 1, 1, 1, 1]
+    assert sum(block[o] for o in OUTCOMES) == block["n"]
+    assert block["by_category"]["lookup"]["abstained"] == 1
+
+
+def test_the_abstain_flag_is_not_the_abstained_outcome():
+    records = outcome_records()
+    # a correct answer with a caveat, the declined one, and the declined unanswerable one
+    assert [RATES["abstain_flag"](r) for r in records] == [
+        False, True, False, True, False, False, True]
+    block = summarize(records)["A"]
+    assert block["abstain_flag"] == 3 and block["abstained"] == 1
+
+
+def decided(kind: str, source: str = "rule", target: str | None = None,
+            options: tuple[str, ...] = (), **more) -> dict:
+    return {"decision": {"kind": kind, "source": source, "target": target,
+                         "clarify_options": list(options), **more}}
+
+
+ASKED = score(item(AVAILABLE), View(text="Which report did you mean?"), Evidence())
+
+
+@pytest.mark.parametrize(("detail", "kind"), [
+    (decided("clarify", "llm_confirm", "inventory_lookup", ("inventory_lookup",)), "confirm"),
+    # the write gate holds a write back with one option, whichever arm picked it
+    (decided("clarify", "rule", "create_po", ("create_po",)), "confirm"),
+    (decided("clarify", "rule", "inventory_lookup", ("inventory_lookup", "po_status"),
+             scope_guard=True), "scope"),
+    (decided("clarify", "rule", "inventory_lookup", ("inventory_lookup",), scope_guard=True),
+     "scope"),
+    # a result file from before scope_guard was recorded: a target and two options
+    (decided("clarify", "rule", "inventory_lookup", ("inventory_lookup", "po_status")),
+     "scope"),
+    (decided("clarify", "rule", None, ("inventory_lookup", "po_status"), scope_guard=False),
+     "which_report"),
+    (decided("tool", "rule", "inventory_lookup"), "after_result"),
+    (decided("chat", "fallback"), "no_report"),
+    ({}, "no_report"),
+])
+def test_twotrack_abstentions_are_sorted_by_what_routing_decided(detail, kind):
+    assert abstention_kind(as_record(item(AVAILABLE), ASKED, "B_seen", detail=detail)) == kind
+
+
+def test_a_two_option_model_question_is_a_choice_not_a_one_click_confirmation():
+    detail = decided("clarify", "llm_confirm", None, ("inventory_lookup", "po_status"),
+                     scope_guard=False)
+    assert abstention_kind(as_record(item(AVAILABLE), ASKED, "B_seen",
+                                     detail=detail)) == "which_report"
+
+
+def test_only_twotrack_answers_scored_abstained_have_a_kind():
+    detail = decided("clarify", "llm_confirm", "inventory_lookup", ("inventory_lookup",))
+    answered = score(item(AVAILABLE), View(text="376 units are available."), INVENTORY)
+    assert abstention_kind(as_record(item(AVAILABLE), answered, "B_seen", detail=detail)) is None
+    assert abstention_kind(as_record(item(AVAILABLE), ASKED, "A", detail=detail)) is None
+    records = [as_record(item(AVAILABLE), ASKED, view, detail=detail)
+               for view in ("A", "B_seen", "B_text")]
+    summary = summarize(records)
+    assert summary["A"]["abstention_kinds"] is None
+    assert summary["B_seen"]["abstention_kinds"] == summary["B_text"]["abstention_kinds"] == {
+        "confirm": 1}
 
 
 # ---------------------------------------------------------------- v2: where a credit came from
