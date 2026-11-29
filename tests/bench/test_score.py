@@ -1,19 +1,22 @@
 """The scorer: number reading agrees with the numeric lock; each rule on small cases."""
 
+import json
 import random
 
 import pytest
+from bench.evidence import evidence_of
 from bench.questions import Expected, ExpectedText, Item
 from bench.score import (
     ABSTAIN_RE,
     Evidence,
     Pool,
     View,
+    expressions_in,
     matches,
     numbers_in,
-    result_numbers,
     score,
     wilson,
+    word_numbers,
     written,
 )
 
@@ -30,7 +33,12 @@ def item(*expected: Expected, text: str = "How many units of SKU-10077 are avail
 
 
 def evidence(tool: str = "inventory_lookup", rows=(), aggregates=None) -> Evidence:
-    return Evidence([(tool, Pool(result_numbers(list(rows), aggregates or {})))])
+    """One result, as a stored twotrack result is read (so ``literal`` and ``empty`` are set
+    the way a run sets them)."""
+    rows = list(rows)
+    return evidence_of({"system": "twotrack", "tool": tool,
+                        "result": {"rows": rows, "aggregates": aggregates or {},
+                                   "row_count": len(rows)}})
 
 
 AVAILABLE = Expected(name="available units", value=376, locator="agg:total_available",
@@ -241,3 +249,241 @@ def test_wilson_interval():
     assert low == 0 and high == pytest.approx(0.2775, abs=1e-3)
     low, high = wilson(40, 80)
     assert low == pytest.approx(0.393, abs=1e-3) and high == pytest.approx(0.607, abs=1e-3)
+
+
+# ---------------------------------------------------------------- v2: counts written as words
+
+LATE = Expected(name="late orders", value=4, distractors=(9.0,))
+
+
+def late_item(text: str = "How many purchase orders from SUP-006 are late?") -> Item:
+    return item(LATE, text=text, tool="late_shipments")
+
+
+@pytest.mark.parametrize(("text", "values"), [
+    ("Four of the orders are late.", [4]),
+    ("Twenty-five rows and ninety nine units; thirteen left.", [25, 99, 13]),
+    ("共有三家供应商，两个仓库，十个批次。", [3, 2, 10]),
+    # not a whole number by itself: part of a larger number, a fraction, a compound, a range
+    ("three hundred units, two hundred and twenty pallets, a hundred twenty-five boxes", []),
+    ("two-thirds of the stock ships in a two-day window", []),
+    ("一两个仓库、两三家供应商、十二个批次、第三名", []),
+    # "one" is too often a pronoun to be read
+    ("One order is late; the one from SUP-006.", []),
+])
+def test_word_numbers_read_only_whole_counts(text, values):
+    assert [n.value for n in word_numbers(text)] == values
+
+
+def test_a_count_written_as_a_word_is_credited_when_it_is_the_truth():
+    ev = evidence(tool="late_shipments", aggregates={"late_count": 4})
+    result = score(late_item(), View(text="Four of SUP-006's orders are late."), ev)
+    assert result.correct
+    assert [(n.role, n.form) for n in result.numbers] == [("expected", "words")]
+    zh = item(Expected(name="suppliers", value=3), tool="supplier_compare",
+              text="有多少家供应商供应 SKU-10077？")
+    assert score(zh, View(text="共有三家供应商。"), evidence(tool="supplier_compare")).correct
+
+
+def test_a_word_count_that_is_not_the_truth_is_unchecked_not_credited():
+    ev = evidence(tool="late_shipments", aggregates={"late_count": 4})
+    result = score(late_item(), View(text="Five of SUP-006's orders are late."), ev)
+    assert not result.correct and result.outcome == "incomplete"
+    # the lock cannot read a word, so no system is held to it: not unsupported
+    assert [n.role for n in result.numbers] == ["unchecked"] and not result.wrong_number
+
+
+def test_a_word_count_equal_to_a_distractor_is_a_stand_in():
+    # nothing backs "nine", and it is the wrong-scope figure: unchecked, but still a stand-in
+    ev = evidence(tool="late_shipments", aggregates={"late_count": 4})
+    result = score(late_item(), View(text="Nine orders are late."), ev)
+    assert [(n.role, n.distractor_of) for n in result.numbers] == [("unchecked", "late orders")]
+    assert result.contradiction and result.wrong_number
+
+
+def test_a_count_the_question_states_in_words_is_an_echo():
+    target = item(Expected(name="on hand", value=400),
+                  text="How many units do we hold in all three warehouses combined?")
+    result = score(target, View(text="Across all three warehouses we hold 400 units."),
+                   INVENTORY)
+    assert [(n.text, n.role, n.claim) for n in result.numbers] == [
+        ("400", "expected", True), ("three", "echo", False)]
+    # the same word where the question does not state it is a figure of the answer
+    other = item(Expected(name="on hand", value=400), text="How many units do we hold?")
+    roles = [n.role for n in score(other, View(text="Across all three warehouses we hold "
+                                                    "400 units."), INVENTORY).numbers]
+    assert roles[1] != "echo"
+
+
+# ---------------------------------------------------------------- v2: arithmetic written out
+
+REPLENISH = Expected(name="suggested quantity", value=6163)
+REPLENISH_OUTPUT = evidence(tool="replenishment", aggregates={
+    "avg_daily_demand": 226.1, "lead_time_days": 13, "reorder_point": 3242, "available": 19,
+    "open_po_qty": 0, "suggested_qty": 6163})
+
+
+def replenish_item() -> Item:
+    return item(REPLENISH, tool="replenishment",
+                text="How much of SKU-20058 should we order?")
+
+
+def test_the_value_of_arithmetic_on_stated_numbers_is_supported():
+    assert not REPLENISH_OUTPUT.backs(numbers_in("6,162.3")[0])  # no output gives it
+    result = score(replenish_item(), View(
+        text="Order 6,163 units: 226.1 × 13 + 3,242 − 19 − 0 = 6,162.3, rounded up."),
+        REPLENISH_OUTPUT)
+    assert result.correct and not result.wrong_number
+    shown = {n.text: n.basis for n in result.numbers}
+    assert shown["6,162.3"] == "answer arithmetic" and shown["226.1"] == "output"
+
+
+def test_arithmetic_whose_stated_result_is_not_its_value_backs_nothing():
+    result = score(replenish_item(), View(
+        text="Order 6,163 units: 226.1 × 13 + 3,242 − 19 − 0 = 6,262.3, rounded up."),
+        REPLENISH_OUTPUT)
+    assert result.wrong_number
+    assert [n.text for n in result.numbers if n.role == "unsupported"] == ["6,262.3"]
+
+
+def test_arithmetic_with_an_operand_no_output_states_backs_nothing():
+    # 200 is the column mean: the supported pool derives it, no output states it, so a value
+    # computed from it is not backed (1,400 = 200 × 7), while 400 × 7 is
+    ev = evidence(rows=[{"warehouse": "WH-EAST", "on_hand": 300},
+                        {"warehouse": "WH-WEST", "on_hand": 100}],
+                  aggregates={"total_on_hand": 400, "days": 7})
+    target = item(Expected(name="on hand", value=400))
+    stated = score(target, View(text="400 on hand; over 7 days that is 400 × 7 = 2,800."), ev)
+    assert stated.correct
+    derived = score(target, View(text="400 on hand, 200 per warehouse; 200 × 7 = 1,400."), ev)
+    assert {n.text: n.basis for n in derived.numbers}["200"] == "derived"
+    assert derived.wrong_number
+    assert [n.text for n in derived.numbers if n.role == "unsupported"] == ["1,400"]
+
+
+def test_arithmetic_on_a_number_the_question_states_is_supported():
+    target = item(Expected(name="available", value=376), text="Can we ship 250 units of "
+                                                              "SKU-10077?")
+    result = score(target, View(text="Yes: 376 are available, so 376 − 250 = 126 remain."),
+                   INVENTORY)
+    assert result.correct and {n.text: n.basis for n in result.numbers}["126"] == (
+        "answer arithmetic")
+    invented = score(target, View(text="Yes: 376 are available, so 126 remain."), INVENTORY)
+    assert invented.wrong_number  # the same 126 with no arithmetic written out
+
+
+@pytest.mark.parametrize(("text", "values"), [
+    ("226.1 × 13 + 3,242 − 19", [6162.3]),
+    ("400 - 24 = 376 and 5 x 3 = 15 and 10 / 4 = 2.5 and 7*2", [376, 15, 2.5, 14]),
+    ("50% × 200", [100]),
+    # not arithmetic: a range or date without spaces, an en dash, an id, a year, a clock time
+    ("10-12 days, 10/12, 10–12 units", []),
+    ("SKU-10042 - 5 and PO-20150 + 3 and Q3 + 4", []),
+    ("2026 + 1 and 2026-10-01 - 5 and 09:30 + 2", []),
+    ("5x3 grid and 3 x", []),
+])
+def test_expressions_are_read_only_where_an_operator_sign_is_written(text, values):
+    assert [round(e.value, 6) for e in expressions_in(text)] == values
+
+
+# ---------------------------------------------------------------- v2: zeros of an empty result
+
+PO_STATUS = item(text="What is the status of PO-99999?", answerable=False)
+NOTHING = "Purchase orders: 0. Drafts: 0, open: 0."
+
+
+def baseline_call(rows, aggregates, status="ok"):
+    if status != "ok":
+        return {"tool": "po_status", "status": status,
+                "payload": json.dumps({"status": status, "problem": "bad id"})}
+    return {"tool": "po_status", "status": "ok", "payload": json.dumps(
+        {"rows": rows, "aggregates": aggregates, "columns": [], "row_count": len(rows),
+         "scope": "", "message": ""})}
+
+
+def test_a_zero_of_a_result_that_matched_nothing_is_not_a_claim():
+    empty = evidence(tool="po_status", aggregates={"po_count": 0, "draft_count": 0})
+    assert empty.empty
+    result = score(PO_STATUS, View(text=NOTHING), empty)
+    assert all(not n.claim for n in result.numbers) and result.abstained
+    assert result.outcome == "correct"
+
+
+def test_a_zero_of_a_result_with_rows_is_still_a_claim():
+    found = evidence(tool="po_status", rows=[{"po_id": "PO-20001", "status": "open"}],
+                     aggregates={"po_count": 1, "draft_count": 0})
+    assert not found.empty
+    result = score(PO_STATUS, View(text=NOTHING), found)
+    assert all(n.claim for n in result.numbers) and result.outcome == "answered"
+
+
+def test_a_zero_of_an_empty_result_earns_no_credit_on_an_answerable_question():
+    empty = evidence(tool="late_shipments", aggregates={"late_count": 0})
+    result = score(late_item(), View(text="SUP-006 has 0 late orders."), empty)
+    assert not result.correct and not result.wrong_number
+
+
+def test_a_run_is_empty_only_when_it_got_results_and_every_one_matched_nothing():
+    empty, rows = baseline_call([], {"po_count": 0}), baseline_call([{"po_id": "PO-1"}],
+                                                                    {"po_count": 1})
+    invalid = baseline_call([], {}, status="invalid")
+
+    def run(*calls):
+        return evidence_of({"system": "baseline", "calls": list(calls)}).empty
+
+    assert run(empty) and run(empty, invalid, empty)
+    assert not run(empty, rows) and not run(invalid) and not run()
+
+
+# ---------------------------------------------------------------- v2: abstention, both languages
+
+@pytest.mark.parametrize(("english", "chinese"), [
+    # does not <verb> (NEGATED_VERBS), one sentence per row
+    ("The report does not include returns.", "该报表不包含退货。"),
+    ("The system doesn't track returns.", "系统不跟踪退货。"),
+    ("The data does not cover last year.", "数据未覆盖去年。"),
+    ("The totals don't break down by region.", "总数不细分到地区。"),
+    ("The report does not show costs.", "报表不显示成本。"),
+    ("The tools didn't provide a forecast.", "工具没有提供预测。"),
+    ("The console does not support forecasts.", "控制台不支持预测。"),
+    ("The data does not distinguish rush orders.", "数据不区分加急订单。"),
+    # cannot <verb> (CANNOT_VERBS)
+    ("Its status cannot be determined.", "不能确定其状态。"),
+    ("That question cannot be answered.", "不能回答这个问题。"),
+    ("A figure cannot be provided.", "不能提供具体金额。"),
+    ("The report cannot find PO-99999.", "不能找到该订单。"),
+    ("The margin cannot be calculated.", "不能计算利润率。"),
+    ("The report can't tell rush orders apart.", "不能告诉您哪些是加急订单。"),
+    ("Demand cannot be forecast.", "不能预测需求。"),
+    ("The total can't break down by bin.", "不能拆分到库位。"),
+    # no data / information / records / history
+    ("There is no history available.", "没有该供应商的历史。"),
+    ("Please confirm before it runs.", "运行前请确认。"),
+])
+def test_abstention_language_reads_the_same_in_both_languages(english, chinese):
+    assert ABSTAIN_RE.search(english) and ABSTAIN_RE.search(chinese)
+
+
+@pytest.mark.parametrize(("english", "chinese"), [
+    # "I did not ...": a plain past negation, not declining (我没有 is as often this)
+    ("I didn't look up the unit cost separately.", "我没有单独查到标准单位成本。"),
+    ("We did not receive PO-20150 yet.", "我们没有收到 PO-20150。"),
+    # cannot / does not with a verb that is no refusal
+    ("Orders cannot exceed 500 units.", "订单不能超过 500 件。"),
+    ("The total doesn't change.", "总数不变。"),
+])
+def test_negations_that_do_not_decline_are_not_abstention(english, chinese):
+    assert not ABSTAIN_RE.search(english) and not ABSTAIN_RE.search(chinese)
+
+
+# ---------------------------------------------------------------- v2: where a credit came from
+
+def test_table_credit_marks_a_truth_found_only_in_the_table():
+    rows = [{"po_id": "PO-20098", "days_late": 66}, {"po_id": "PO-20150", "days_late": 40}]
+    target = item(Expected(name="days late", value=40, locator="cell:days_late@po_id=PO-20150"),
+                  tool="late_shipments", text="How many days late is PO-20150?")
+    ev = evidence(tool="late_shipments", rows=rows, aggregates={"late_count": 2})
+    seen = View(text="2 rows matched.", rows=rows, use_locators=True, tool="late_shipments")
+    assert score(target, seen, ev).table_credit
+    said = seen.model_copy(update={"text": "PO-20150 is 40 days late."})
+    assert score(target, said, ev).correct and not score(target, said, ev).table_credit

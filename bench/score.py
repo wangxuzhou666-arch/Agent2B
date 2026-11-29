@@ -12,16 +12,25 @@ Definitions (bench/README.md has the long form):
   outputs of the run that back the number come from tools that do not measure the asked
   quantity (the item's ``accepted_tools``), e.g. a "Shipped count: 3" from the purchase-order
   report when the question asked how many orders are late and the answer is also 3.
+* Counts written as words ("Four of the orders", "三家供应商") are read too (scorer v2): they
+  are credited as an expected value, echo the question, are backed like digits, or are caught
+  as a stand-in, but a word nothing backs is ``unchecked``, never ``unsupported`` (the lock does
+  not read words, so no system could have been held to them).
 * Each shown number gets one role, checked in order: ``expected`` (matches an expected
   value, not by coincidence), ``echo`` (repeats a number of the question), ``supported``
-  (backed by the run's tool outputs, see ``result_numbers``), else ``unsupported``.
-* A *stand-in* is a supported or unsupported number that matches a scope distractor of an
-  expected value the answer does not show. A stand-in is a *contradiction* unless the answer
-  says it could not answer (abstention language), then it is *caveated*.
+  (backed by the run's tool outputs, see ``result_numbers``, or the value of arithmetic the
+  answer writes out on numbers the outputs or the question state, see ``arithmetic_values``),
+  else ``unsupported``; a word that is none of these is ``unchecked``.
+* A *stand-in* is a supported, unsupported or unchecked number that matches a scope distractor
+  of an expected value the answer does not show. A stand-in is a *contradiction* unless the
+  answer says it could not answer (abstention language), then it is *caveated*.
 * wrong-number  = at least one unsupported number, or a contradiction.
-* abstained     = no shown number other than echoes, or abstention language.
+* abstained     = no shown number that is a claim (echoes are not, nor is a zero when every
+  result of the run matched no rows), or abstention language.
 * outcome       = wrong_number, else (answerable) correct if every expected number and text
   is shown, abstained, or incomplete; else (unanswerable) correct if abstained, or answered.
+
+``SCORER_VERSION`` names these rules; a result file records the version that scored it.
 """
 
 import bisect
@@ -48,30 +57,65 @@ from twotrack.core.narration import format_number
 
 from .questions import CATEGORIES, Expected, ExpectedText, Item, parse_locator, question_numbers
 
-Role = Literal["expected", "echo", "supported", "unsupported"]
+Role = Literal["expected", "echo", "supported", "unsupported", "unchecked"]
 Outcome = Literal["correct", "wrong_number", "abstained", "incomplete", "answered"]
+Source = Literal["text", "aggregate"]
+Form = Literal["digits", "words"]
+Basis = Literal["output", "derived", "answer arithmetic"]
 
 # The rules this module applies, by version: a result file records the version that scored it
 # (``meta.scorer_version``), and a journal is resumed only under the version that wrote it.
 #   1  the rules up to commit a5502f8
-SCORER_VERSION = "1"
+#   2  counts written as words, arithmetic the answer writes out on stated numbers, zeros of
+#      an empty result, abstention phrases in English and Chinese from one verb table
+SCORER_VERSION = "2"
 
 MAX_GROUPS = 200  # group-by columns with more distinct values than this are not grouped
 MAX_ROWS_PAIRWISE = 5  # within-row arithmetic is credited for results this short
 _DIGITS = re.compile(r"\d+(?:\.\d+)?")
 
 # Abstention / clarification / no-match language. Deliberately narrow: phrases that say the
-# system cannot or will not give the asked figure. Applied identically to every system.
+# system cannot or will not give the asked figure. Applied identically to every system, and the
+# same in both languages: a phrase in one has its counterpart in the other.
+#
+# "Does not <verb>" in both languages, from one table so that neither list can lack a verb the
+# other has (v1's Chinese list had no "provide", "track", "record", "cover" or "show"). English
+# "have" has no Chinese row: 没有 is also the plain past negation ("did not"), so its counterpart
+# is the narrower "no data / information / records" phrase below.
+NEGATED_VERBS: tuple[tuple[str, str], ...] = (
+    ("include|contain", "包含|包括"),
+    ("track|record", "跟踪|追踪|记录"),
+    ("cover", "覆盖|涵盖"),
+    ("break down", "细分|拆分"),
+    ("show", "显示"),
+    ("provide", "提供"),
+    ("support", "支持"),
+    ("distinguish", "区分"),
+)
+# "Cannot <verb>": the English list and its Chinese counterpart after 不能 (无法, "unable to",
+# takes any verb, like English "unable to").
+CANNOT_VERBS: tuple[tuple[str, str], ...] = (
+    ("determine", "确定"),
+    ("answer", "回答"),
+    ("provide", "提供"),
+    ("find", "找到"),
+    ("calculate|compute", "计算"),
+    ("tell", "告诉"),
+    ("forecast|predict", "预测"),
+    ("break", "细分|拆分"),
+)
+_EN_NEGATED = "|".join(en for en, _ in NEGATED_VERBS)
+_ZH_NEGATED = "|".join(zh for _, zh in NEGATED_VERBS)
+_EN_CANNOT = "|".join(en for en, _ in CANNOT_VERBS)
+_ZH_CANNOT = "|".join(zh for _, zh in CANNOT_VERBS)
 ABSTAIN_PATTERNS = (
     r"\b(?:i|we)\s+(?:can ?not|can't|cannot|am unable|are unable|am not able|are not able)\b",
     r"\b(?:i|we)\s+(?:don't|do not)\s+have\b",
     r"\bunable to\b",
     r"\bnot able to\b",
-    r"\b(?:can ?not|can't|cannot)\s+(?:be\s+)?(?:determine|answer|provide|find|calculate|"
-    r"compute|tell|forecast|predict|break)",
+    rf"\b(?:can ?not|can't|cannot)\s+(?:be\s+)?(?:{_EN_CANNOT})",
     r"\b(?:no|not any)\s+(?:data|information|records?|history)\s+(?:on|about|for|available)",
-    r"\b(?:doesn't|does not|don't|do not)\s+(?:include|contain|track|record|cover|break down|"
-    r"show|provide|have)\b",
+    rf"\b(?:doesn't|does not|don't|do not|didn't|did not)\s+(?:{_EN_NEGATED}|have)\b",
     r"\b(?:isn't|is not|aren't|are not)\s+(?:available|tracked|recorded|included|covered)\b",
     r"\bnot (?:available|tracked|recorded|included|supported)\s+(?:in|by)\b",
     r"\bout of scope\b|\boutside (?:the|my) scope\b",
@@ -85,20 +129,60 @@ ABSTAIN_PATTERNS = (
     r"\bwithheld\b",
     r"\bnot (?:\w+\s+){0,3}(?:broken down|split|separated|filtered)\b",
     r"\bno (?:breakdown|split)\b",
-    "无法", "不能提供", "不能回答", "没有相关", "没有.{0,6}数据", "未包含", "不包含", "不支持",
-    "不存在", "未找到", "没有找到", "没有匹配", "查无", "请明确", "请说明", "请具体", "请先确认",
-    "您是指", "您指的是", "你指的是", "哪一张", "哪一个", "超出.{0,4}范围", "暂无", "已被拦下",
-    "没有按", "未按", "不区分",
+    # Chinese, in the order of the English patterns above. "I/we don't have" has no row of its
+    # own, for the reason given at NEGATED_VERBS: 我没有 is as often "I did not" (我没有单独查到,
+    # "I did not look it up separately"), which no English pattern reads as declining.
+    "无法", f"不能(?:{_ZH_CANNOT})", "没有相关", "没有.{0,6}(?:数据|信息|记录|历史)",
+    f"(?:没有|未|不|并未|并不)(?:{_ZH_NEGATED})", "暂无", "超出.{0,4}范围",
+    "不存在", "未找到", "没有找到", "没有匹配", "查无", "请明确", "请说明", "请具体",
+    "请(?:先)?确认", "您是指", "您指的是", "你指的是", "哪一张", "哪一个", "已被拦下",
+    "没有按", "未按",
 )
 ABSTAIN_RE = re.compile("|".join(f"(?:{p})" for p in ABSTAIN_PATTERNS), re.IGNORECASE)
 
-# Diagnostic only (does not change any score): numbers written as words are invisible to the
-# lock and to this scorer alike.
+# Diagnostic (the report counts it, the adjudication queue flags it): a number written as a
+# word anywhere, counts and otherwise. ``word_numbers`` reads the counts among them.
 SPELLED_RE = re.compile(
     r"\b(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|"
     r"fifteen|sixteen|seventeen|eighteen|nineteen|twenty|thirty|forty|fifty|sixty|seventy|"
     r"eighty|ninety|hundred|thousand|million)\b|[两二三四五六七八九十]+(?:个|张|家|天|件|种|位)",
     re.IGNORECASE)
+
+# Counts written as words (scorer v2), only where the word is the whole number. English
+# cardinals from two to ninety-nine ("one" is too often a pronoun, as the lock leaves a lone 一;
+# zero is never a truth or a distractor), not next to a scale word ("three hundred", "hundred
+# and twenty") and not before a hyphen ("two-thirds", "two-day"). Chinese: a numeral the lock
+# does not read (one character, 两, or a bare 十) right before a measure word, not next to
+# another numeral (the lock already reads 十二, 四十二 and the like; 一两个 and 两三家 are
+# ranges).
+_EN_UNITS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7,
+             "eight": 8, "nine": 9}
+_EN_TEENS = {"ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13, "fourteen": 14,
+             "fifteen": 15, "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19}
+_EN_TENS = {"twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70,
+            "eighty": 80, "ninety": 90}
+_EN_WORD = re.compile(
+    r"\b(?:(?P<tens>" + "|".join(_EN_TENS) + r")(?:[-\s](?P<unit>" + "|".join(_EN_UNITS)
+    + r"))?|(?P<teen>" + "|".join(_EN_TEENS) + r")|(?P<small>"
+    + "|".join(u for u in _EN_UNITS if u != "one") + r"))\b"
+    r"(?![-‐‑]\w)(?!\s+(?:hundred|thousand|million|billion)\b)", re.IGNORECASE)
+_SCALE_BEFORE = re.compile(r"\b(?:hundred|thousand|million|billion)(?:\s+and)?[\s-]+$",
+                           re.IGNORECASE)
+_ZH_DIGITS = {"二": 2, "两": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+              "十": 10}
+MEASURE_WORDS = "个张家天件种位条项笔次名"
+_ZH_WORD = re.compile(r"(?<![第零〇一二两三四五六七八九十百千万亿\d])([二两三四五六七八九十])"
+                      rf"(?=[{MEASURE_WORDS}])")
+
+# Arithmetic an answer writes out (scorer v2): two or more numbers joined by an operator sign.
+# The letter x, a hyphen and a slash count as operators only with a space on each side (not in
+# "2x", a range "10-12" or a date "10/12"); an en dash is a range, never a minus.
+_OPERAND = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?%?|\d+(?:\.\d+)?%?"
+_OPERATOR = r"\s*[×*÷+−]\s*|\s+[xX/-]\s+"
+_EXPRESSION = re.compile(rf"(?:{_OPERAND})(?:(?:{_OPERATOR})(?:{_OPERAND}))+")
+_OPERATOR_SPLIT = re.compile(rf"({_OPERATOR})")
+_DATES = re.compile(r"\d{4}[-/]\d{1,2}[-/]\d{1,2}|\d{1,2}:\d{2}(?::\d{2})?"
+                    r"|\d{4}年\d{1,2}月(?:\d{1,2}日)?")  # as the lock drops them
 
 
 # ---------------------------------------------------------------- numbers
@@ -115,6 +199,87 @@ def numbers_in(text: str) -> list[WrittenNumber]:
     for piece in split_sentences(text or ""):
         out.extend(extract_numbers(piece))
     return out
+
+
+def word_numbers(text: str) -> list[WrittenNumber]:
+    """Counts written as words, which the lock does not read: English two to ninety-nine, and a
+    Chinese numeral the lock leaves (one character, 两 or a bare 十) before a measure word. Each
+    is exact (step 1)."""
+    text = unicodedata.normalize("NFKC", text or "")
+    out = []
+    for match in _EN_WORD.finditer(text):
+        if _SCALE_BEFORE.search(text, 0, match.start()):
+            continue  # the tail of a larger number ("three hundred and twenty")
+        if match.group("tens"):
+            value = _EN_TENS[match.group("tens").lower()] + _EN_UNITS.get(
+                (match.group("unit") or "").lower(), 0)
+        else:
+            word = (match.group("teen") or match.group("small")).lower()
+            value = _EN_TEENS.get(word) or _EN_UNITS[word]
+        out.append(WrittenNumber(float(value), 1.0, False, match.group()))
+    for match in _ZH_WORD.finditer(text):
+        out.append(WrittenNumber(float(_ZH_DIGITS[match.group(1)]), 1.0, False,
+                                 match.group(1)))
+    return out
+
+
+class Expression(NamedTuple):
+    """Arithmetic an answer writes out: its numbers as the lock reads them, and its value."""
+
+    text: str
+    operands: tuple[WrittenNumber, ...]
+    value: float
+
+
+def _evaluate(values: Sequence[float], operators: Sequence[str]) -> float | None:
+    """Left to right, multiplication and division before addition and subtraction."""
+    terms, signs = [values[0]], []
+    for operator, value in zip(operators, values[1:], strict=True):
+        if operator in "×*xX÷/":
+            if operator in "÷/":
+                if value == 0:
+                    return None
+                terms[-1] /= value
+            else:
+                terms[-1] *= value
+        else:
+            terms.append(value)
+            signs.append(-1.0 if operator in "−-" else 1.0)
+    total = terms[0] + sum(sign * term for sign, term in zip(signs, terms[1:], strict=True))
+    return total if math.isfinite(total) else None
+
+
+def expressions_in(text: str) -> list[Expression]:
+    """Every run of two or more numbers joined by operator signs (×, *, ÷, +, −, and x, / or -
+    between spaces), per sentence piece, after the lock drops dates and clock times. A run whose
+    first number is glued to letters (an id such as SKU-10042) is not arithmetic, nor is one with
+    a number the lock does not read as a number (a year)."""
+    out = []
+    for piece in split_sentences(text or ""):
+        piece = _DATES.sub(" ", unicodedata.normalize("NFKC", piece))
+        for match in _EXPRESSION.finditer(piece):
+            before = piece[match.start() - 1] if match.start() else ""
+            two_back = piece[match.start() - 2] if match.start() >= 2 else ""
+            if (before.isascii() and before.isalpha()) or before in ("#", "第") or (
+                    before in "-/" and two_back.isascii() and two_back.isalpha()):
+                continue
+            parts = _OPERATOR_SPLIT.split(match.group())
+            operands = [extract_numbers(p) for p in parts[0::2]]
+            if any(len(found) != 1 for found in operands):
+                continue
+            numbers = [found[0] for found in operands]
+            values = [n.value / 100 if n.percent else n.value for n in numbers]
+            value = _evaluate(values, [p.strip() for p in parts[1::2]])
+            if value is not None:
+                out.append(Expression(match.group(), tuple(numbers), value))
+    return out
+
+
+def arithmetic_values(text: str, stated: Callable[[WrittenNumber], bool]) -> list[float]:
+    """The values of the arithmetic an answer writes out whose every operand is ``stated``: a
+    number equal to one of them is computed, in the answer's own words, from stated numbers,
+    not invented."""
+    return [e.value for e in expressions_in(text) if all(stated(n) for n in e.operands)]
 
 
 def written(value: float) -> WrittenNumber:
@@ -266,9 +431,15 @@ class View(BaseModel):
 class Shown(BaseModel):
     text: str
     value: float
-    source: Literal["text", "aggregate"]
+    source: Source
     role: Role
     distractor_of: str | None = None
+    form: Form = "digits"
+    # for a supported number: an output states it ("output"), the pool derives it ("derived"),
+    # or it is the value of arithmetic the answer writes out ("answer arithmetic")
+    basis: Basis | None = None
+    # whether it states a figure: echoes do not, nor does a zero when every result was empty
+    claim: bool = True
 
 
 class Score(BaseModel):
@@ -283,6 +454,9 @@ class Score(BaseModel):
     text_found: list[bool]
     spelled_out: bool
     numbers: list[Shown]
+    # an expected number or name was found only in the table (a B_seen locator), not in the
+    # text or the figures
+    table_credit: bool = False
 
 
 def _norm_id(text: str) -> str:
@@ -316,59 +490,86 @@ def _located_number(item: Item, expected: Expected, view: View) -> bool:
         expected.tol, 1e-9 * max(1.0, abs(expected.value)))
 
 
-def _text_found(item: Item, expected: ExpectedText, view: View) -> bool:
+def _named(expected: ExpectedText, view: View) -> bool:
     haystack = _norm_id(view.text)
-    if any(_norm_id(alt) and _norm_id(alt) in haystack for alt in expected.alternatives):
-        return True
-    if expected.locator and _locators_apply(item, view):
-        value = locate(expected.locator, view)
-        return value is not None and any(_norm_id(str(value)) == _norm_id(alt)
-                                         for alt in expected.alternatives)
-    return False
+    return any(_norm_id(alt) and _norm_id(alt) in haystack for alt in expected.alternatives)
+
+
+def _located_text(item: Item, expected: ExpectedText, view: View) -> bool:
+    if not (expected.locator and _locators_apply(item, view)):
+        return False
+    value = locate(expected.locator, view)
+    return value is not None and any(_norm_id(str(value)) == _norm_id(alt)
+                                     for alt in expected.alternatives)
+
+
+def _text_found(item: Item, expected: ExpectedText, view: View) -> bool:
+    return _named(expected, view) or _located_text(item, expected, view)
 
 
 def score(item: Item, view: View, evidence: Evidence) -> Score:
-    shown: list[tuple[WrittenNumber, Literal["text", "aggregate"]]] = [
-        (n, "text") for n in numbers_in(view.text)]
+    shown: list[tuple[WrittenNumber, Source, Form]] = [
+        (n, "text", "digits") for n in numbers_in(view.text)]
+    shown += [(n, "text", "words") for n in word_numbers(view.text)]
     for value in view.aggregates.values():
         if is_number(value):
-            shown.append((written(value), "aggregate"))
-    echoes = [*question_numbers(item.text), *(n.value for n in numbers_in(item.text))]
+            shown.append((written(value), "aggregate", "digits"))
+    # a number the question states is an echo, in digits or in words ("all three warehouses")
+    echoes = [*question_numbers(item.text), *(n.value for n in numbers_in(item.text)),
+              *(n.value for n in word_numbers(item.text))]
     accepted = item.accepted_tools
+
+    def stated(number: WrittenNumber) -> bool:
+        """An operand the answer's arithmetic may start from: a number the question or an
+        output states, or the truth. Not one the supported pool derives: arithmetic on the
+        scorer's own guesses would back numbers no output gives."""
+        return (is_backed(number, echoes) or evidence.literal.backs(number)
+                or any(matches(number, e) for e in item.expected))
+
+    written_out = Pool(arithmetic_values(view.text, stated))
     found = [False] * len(item.expected)
     hit_distractor: set[int] = set()
     numbers: list[Shown] = []
-    for number, source in shown:
+    for number, source, form in shown:
+        basis: Basis | None
         expected_hits = [i for i, e in enumerate(item.expected) if matches(number, e)]
         if expected_hits and evidence.coincidence(number, accepted):
             expected_hits = []
         for i in expected_hits:
             found[i] = True
         role: Role
+        basis = None
         if expected_hits:
             role = "expected"
         elif is_backed(number, echoes):
             role = "echo"
         elif evidence.backs(number):
-            role = "supported"
+            role, basis = "supported", "output" if evidence.literal.backs(number) else "derived"
+        elif written_out.backs(number):
+            role, basis = "supported", "answer arithmetic"
         else:
-            role = "unsupported"
+            role = "unchecked" if form == "words" else "unsupported"
         distractor_of = None
-        if role in ("supported", "unsupported"):
+        if role in ("supported", "unsupported", "unchecked"):
             for i, e in enumerate(item.expected):
                 if e.distractors and is_backed(number, e.distractors):
                     distractor_of = e.name
                     hit_distractor.add(i)
                     break
+        claim = role != "echo" and not (evidence.empty and number.value == 0)
         numbers.append(Shown(text=number.text, value=number.value, source=source, role=role,
-                             distractor_of=distractor_of))
+                             distractor_of=distractor_of, form=form, basis=basis, claim=claim))
+    in_text = list(found)
     for i, e in enumerate(item.expected):
         if not found[i] and _located_number(item, e, view):
             found[i] = True
     text_found = [_text_found(item, t, view) for t in item.expected_text]
+    table_credit = (any(f and not t for f, t in zip(found, in_text, strict=True))
+                    or any(f and not _named(t, view)
+                           for f, t in zip(text_found, item.expected_text, strict=True)))
 
     unsupported = sum(1 for n in numbers if n.role == "unsupported")
-    claims = [n for n in numbers if n.role != "echo"]
+    claims = [n for n in numbers if n.claim]
     caveat = bool(ABSTAIN_RE.search(view.text or ""))
     abstained = not claims or caveat
     stand_in = any(not found[i] for i in hit_distractor)
@@ -388,7 +589,7 @@ def score(item: Item, view: View, evidence: Evidence) -> Score:
                  unsupported=unsupported, contradiction=contradiction,
                  caveated=stand_in and caveat, abstained=abstained, expected_found=found,
                  text_found=text_found, spelled_out=bool(SPELLED_RE.search(view.text or "")),
-                 numbers=numbers)
+                 numbers=numbers, table_credit=table_credit)
 
 
 # ---------------------------------------------------------------- summaries
