@@ -68,6 +68,7 @@ file (`meta.settings`) show the values in force.
 | one | A setting is missing or malformed: a real run without a model id (`--model` or `TWOTRACK_LLM_MODEL`), or a timeout variable that is not a valid number of seconds. Or a journal problem (see Stopping and resuming): `--resume` with no journal or with one from another run, or a journal already there without `--resume`. No model was called. |
 | two | Bad arguments (an unknown flag, both temperature flags, a timeout flag that is not a valid number of seconds), or a real run without `--confirm`. No model was called. |
 | three | Degraded: at least one model call failed (an HTTP error, a timeout, an unparseable reply), after its retries if it had any (see Retries). The result file is still written and says so (`meta.degraded`, `meta.failed_calls`, `meta.failed_call_kinds`), the report opens with a DEGRADED banner, and a warning goes to stderr last. Its numbers must not be quoted. |
+| four | Stopped by `--max-cost-usd` (see Cost cap). No result file is written; what the run finished is in its journal. |
 
 Any other error (filters that match no question, an unreadable `--prices` file) ends with a
 Python traceback, also with exit status one.
@@ -105,6 +106,19 @@ out: a call's `latency_ms` is its last attempt, a question's is its wall time mi
 `retry_ms`. twotrack's own provider does not retry (a slow endpoint costs one timeout); the
 harness does, so that a passing rate limit does not cost a run.
 
+### Cost cap and the model that answered
+
+`--max-cost-usd USD` (default: no cap) adds up, after each question run, the tokens every reply
+reported in `usage` (estimated where an endpoint reports none) at the price entry for the
+`--model` id. Once the total is over the cap the run stops with exit status four and says how
+much it spent and before which question run it stopped; everything it finished is already in
+the journal, and the same command with `--resume` and a higher cap goes on. The cap covers the
+whole run, earlier sessions included. A failed call reports no usage, so it adds nothing, and
+the run can go over the cap by the question run that crossed it. With a cap, a model id that
+has no price entry does not start. Every call also records the `model` its reply named (and
+`system_fingerprint`, when sent); `meta.server_models` counts the calls per model, and the
+report prints them next to the id that was asked for.
+
 ### Running against Claude
 
 Claude answers at its OpenAI-compatible endpoint (the README's Models section has the URL). Put
@@ -125,8 +139,8 @@ own.
 Without `--confirm` the command prints the plan (systems, model, endpoint host, questions,
 repeats, temperature, timeouts), the token estimate and the cost, then exits with status two
 without calling the model. The cost reads `n/a` until the model id has a price entry, in `PRICES`
-(`bench/config.py`, empty as shipped) or in a JSON file of the same shape passed as
-`--prices FILE`. Add `--confirm` once the budget is approved.
+(`bench/config.py`, which ships with `claude-haiku-5-5` and `claude-sonnet-5-5` from Anthropic's
+pricing, checked 2026-11-29) or in a JSON file of the same shape passed as `--prices FILE`. Add `--confirm` once the budget is approved.
 
 ## Systems under test
 

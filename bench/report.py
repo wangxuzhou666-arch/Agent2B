@@ -56,6 +56,14 @@ def degraded_warning(meta: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def server_model_lines(meta: Mapping[str, Any]) -> list[str]:
+    models = meta.get("server_models")
+    if models is None:  # a result file from before the harness recorded it
+        return []
+    named = ", ".join(f"`{model}` ({calls} calls)" for model, calls in models.items())
+    return [f"- Model named in the replies: {named or 'none (no model calls)'}"]
+
+
 def retry_lines(meta: Mapping[str, Any]) -> list[str]:
     """What retrying took. A call that succeeded after a retry does not degrade the run, so
     this line is where it shows."""
@@ -223,6 +231,7 @@ def render(results: Mapping[str, Any]) -> str:
     lines += [
         f"- Date: {meta['started_at']} → {meta['finished_at']}",
         f"- Model: `{meta['model']}` via `{meta['endpoint_host']}`",
+        *server_model_lines(meta),
         f"- Data: seed {data['rng_seed']}, scale {data['scale']}, today {data['today']}; "
         f"data unchanged by the run: {'yes' if data.get('unchanged') else 'NO'}",
         f"- Questions: {qs['run']} of {qs['total']} (set digest `{qs['digest']}`), "

@@ -160,7 +160,9 @@ def plan_text(config: Any) -> str:
             f"Temperature: {temperature_label(config)}; timeouts: {config.timeout:g} s per call, "
             f"{config.route_timeout:g} s for twotrack's routing opinion; up to "
             f"{config.max_retries} retries per call after a 429, a 5xx, a timeout or a "
-            "connection error.", ""]
+            "connection error.",
+            "Cost cap: " + (f"${config.max_cost_usd:,.2f} (--max-cost-usd)"
+                            if config.max_cost_usd is not None else "none") + ".", ""]
     return "\n".join(head) + render_estimate(estimates, models=[config.model],
                                              prices=config.prices, repeats=config.repeats,
                                              systems=sorted(wanted))

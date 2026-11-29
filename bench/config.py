@@ -25,11 +25,16 @@ DEFAULT_TIMEOUT = 60.0
 # twotrack's routing opinion when TWOTRACK_LLM_ROUTE_TIMEOUT_SECONDS is unset: the product's own
 DEFAULT_ROUTE_TIMEOUT = DEFAULT_ROUTE_TIMEOUT_SECONDS
 
-# USD per million tokens, keyed by the model id passed to --model. Left empty on purpose: the
-# owner fills it in (or passes --prices FILE with the same shape) before approving a budget.
-# The harness never guesses a price; a model without an entry reports cost as "n/a".
+# USD per million tokens, keyed by the model id passed to --model; --prices FILE (same shape)
+# adds entries or replaces them. The harness never guesses a price: a model without an entry
+# reports cost as "n/a", and --max-cost-usd refuses to start for it.
 #   "<model id>": {"input_per_mtok": <float>, "output_per_mtok": <float>}
-PRICES: dict[str, dict[str, float | None]] = {}
+# Source: Anthropic's official API pricing, checked 2026-11-29. Haiku's rate is for prompts up
+# to 100K tokens; this harness's largest request is far below that (bench.estimate prints it).
+PRICES: dict[str, dict[str, float | None]] = {
+    "claude-haiku-5-5": {"input_per_mtok": 0.10, "output_per_mtok": 0.50},
+    "claude-sonnet-5-5": {"input_per_mtok": 2.00, "output_per_mtok": 10.00},
+}
 
 
 def clock_for(today: date) -> datetime:

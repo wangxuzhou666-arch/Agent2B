@@ -14,6 +14,10 @@ the record: a call that fails with a 429, a 5xx, a timeout or a connection error
 up to ``max_retries`` times, after the endpoint's ``retry-after`` or else an exponential
 backoff. Its record keeps the attempts and the time they took apart from the last attempt's
 latency, so a backoff never reads as a slow model.
+
+Each reply's ``model`` (and ``system_fingerprint``, when the endpoint sends one) is recorded:
+the model that answered, which an alias or a routing endpoint can make differ from the id asked
+for.
 """
 
 import json
@@ -134,6 +138,8 @@ class CallRecord:
     error: str | None = None  # exception type name only: messages may echo request details
     attempts: int = 1
     retry_ms: float = 0.0  # the attempts before the last one and the waits between them
+    model: str | None = None  # as the reply names it
+    system_fingerprint: str | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -188,7 +194,9 @@ class MeteredClient:
             completion_tokens=int(completion) if completion is not None
             else approx_tokens(text),
             estimated=estimated, prompt_chars=len(request), completion_chars=len(text),
-            tool_calls=calls, attempts=attempts, retry_ms=_ms(started - first)))
+            tool_calls=calls, attempts=attempts, retry_ms=_ms(started - first),
+            model=getattr(reply, "model", None),
+            system_fingerprint=getattr(reply, "system_fingerprint", None)))
         return reply
 
     def _ms_since(self, started: float) -> float:

@@ -41,13 +41,20 @@ default 3; ``bench/metering.py``). One that then succeeds did not make its answe
 it does not degrade the run; every retry is on its call's record and counted in
 ``meta.retries``. A call that still fails degrades the run as above.
 
+``--max-cost-usd`` caps the spend: after each question run, the tokens every reply reported
+are priced at the model id's entry in the price table, and once the total is over the cap the
+run stops (exit code 4) with everything it finished in the journal; ``--resume`` with a higher
+cap goes on. With a cap, a model id that has no price does not start.
+
 Exit codes: 0 a clean run; 1 a setting is missing or malformed, or a resume is refused; 2 bad
-arguments, or a real run without ``--confirm`` (nothing was called); 3 a degraded run.
+arguments, or a real run without ``--confirm`` (nothing was called); 3 a degraded run; 4
+stopped by the cost cap.
 """
 
 import argparse
 import dataclasses
 import json
+import math
 import os
 import re
 import subprocess
@@ -107,6 +114,7 @@ OFFLINE_MODEL = "offline"
 SYSTEMS = ("A", "B", "C")
 REFUSED = 2  # exit code when a real run is requested without --confirm
 DEGRADED = 3  # exit code when a model call failed: the run finished but is not a clean result
+COST_CAP = 4  # exit code when the run stopped at --max-cost-usd: finished work is in the journal
 
 
 @dataclass
@@ -123,6 +131,7 @@ class RunConfig:
     repeats: int = 1
     max_turns: int = DEFAULT_MAX_TURNS
     max_retries: int = DEFAULT_MAX_RETRIES  # per model call; see bench/metering.py
+    max_cost_usd: float | None = None  # stop once the calls cost more (needs a price entry)
     timeout: float = DEFAULT_TIMEOUT  # every call but twotrack's routing opinion
     route_timeout: float = DEFAULT_ROUTE_TIMEOUT  # twotrack's routing opinion
     pin_temperature: float | None = 0.0  # None: each system's own
@@ -425,6 +434,20 @@ def resume_problems(saved: Mapping[str, Any], current: Mapping[str, Any]) -> lis
     return problems
 
 
+class CostCapReached(Exception):
+    """The run spent more than ``--max-cost-usd``; what it finished is in the journal."""
+
+
+def unit_cost(config: RunConfig, unit: Mapping[str, Any]) -> float | None:
+    """USD of a question run's calls at the price of the model id asked for, from the tokens
+    each reply reported (estimated where it reported none). A failed call reports no usage and
+    adds nothing."""
+    calls = unit_calls(unit)
+    return estimated_cost(config.prices, config.model,
+                          sum(c["prompt_tokens"] or 0 for c in calls),
+                          sum(c["completion_tokens"] or 0 for c in calls))
+
+
 class Journal:
     """The run's records as they finish: a JSONL file next to the result file.
 
@@ -494,21 +517,40 @@ def run_benchmark(config: RunConfig, journal: Journal | None = None) -> dict[str
     done: dict[tuple[str, str, int], dict[str, Any]] = {}
     if journal is not None:
         started, done = journal.open(run_identity(config, all_items, items), started)
+    order = run_order(config)
+    plan = [(system, item.id, repeat)
+            for repeat in range(config.repeats) for system in order for item in items]
+    cap = config.max_cost_usd
+    # the cap is for the whole run: what earlier sessions spent counts
+    spent = sum(unit_cost(config, unit) for unit in done.values()) if cap is not None else 0.0
+
+    def stop_over_cap() -> None:
+        if cap is None or spent <= cap:
+            return
+        left = [key for key in plan if key not in done]
+        if left:
+            system, item_id, repeat = left[0]
+            raise CostCapReached(
+                f"spent ${spent:,.4f}, over the --max-cost-usd cap of ${cap:,.4f}, after "
+                f"{len(plan) - len(left)} of {len(plan)} question runs; stopped before "
+                f"{system} {item_id} (repeat {repeat})")
 
     def finish(unit: dict[str, Any]) -> None:
+        nonlocal spent
         if journal is not None:
             journal.append(unit)
         done[_key(unit)] = unit
+        if cap is not None:
+            spent += unit_cost(config, unit)
+        stop_over_cap()
 
-    order = run_order(config)
+    stop_over_cap()
     for repeat in range(config.repeats):
         for system in order:
             todo = [item for item in items if (system, item.id, repeat) not in done]
             if todo:
                 RUNNERS[system](config, todo, repeat, finish)
-    units = [done[(system, item.id, repeat)]
-             for repeat in range(config.repeats) for system in order for item in items]
-    return results_of(config, all_items, items, units, started)
+    return results_of(config, all_items, items, [done[key] for key in plan], started)
 
 
 def unit_calls(unit: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -525,6 +567,14 @@ def retry_counts(units: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     return {"retries": sum(c["attempts"] - 1 for c in calls), "retried_calls": len(calls),
             "recovered_calls": sum(1 for c in calls if c["ok"]),
             "question_runs": sum(1 for in_unit in retried if in_unit)}
+
+
+def server_models(units: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """The ``model`` the successful replies named, with their number of calls (each counted
+    once): the model that answered, whatever id was asked for."""
+    named = Counter(call["model"] or "(not named)"
+                    for unit in units for call in unit_calls(unit) if call["ok"])
+    return dict(sorted(named.items()))
 
 
 def results_of(config: RunConfig, all_items: list[Item], items: list[Item],
@@ -552,6 +602,7 @@ def results_of(config: RunConfig, all_items: list[Item], items: list[Item],
         "finished_at": _now(),
         "provider": config.provider,
         "model": config.model,
+        "server_models": server_models(units),
         "endpoint_host": endpoint_host(config.base_url, config.provider),
         "systems": sorted(config.systems),
         "repeats": config.repeats,
@@ -634,6 +685,17 @@ def _seconds(raw: str) -> float:
         raise argparse.ArgumentTypeError(str(exc)) from None
 
 
+def _usd(raw: str) -> float:
+    expected = "expected a positive number of US dollars"
+    try:
+        value = float(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(expected) from None
+    if not (math.isfinite(value) and value > 0):
+        raise argparse.ArgumentTypeError(expected)
+    return value
+
+
 def _timeouts(args: argparse.Namespace) -> tuple[float, float]:
     """(per call, routing): the flags, else the product's variables, else the defaults. A
     malformed variable stops the run as it stops the server (``SettingsError``)."""
@@ -682,6 +744,10 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--fake-mode", choices=MODES, default="append")
     parser.add_argument("--fake-seed", type=int, default=7)
     parser.add_argument("--prices", default=None, help="JSON price table overriding config")
+    parser.add_argument("--max-cost-usd", type=_usd, default=None,
+                        help="stop once the calls cost more than this (USD, the reported "
+                             "tokens at the model id's price entry, which it requires); "
+                             "default: no cap")
     parser.add_argument("--out", default=None, help="result file (default bench/results/...); "
                         "its journal is written next to it (run.json -> run.records.jsonl)")
     parser.add_argument("--resume", action="store_true",
@@ -706,6 +772,10 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         timeout, route_timeout = _timeouts(args)
     except SettingsError as exc:
         raise SystemExit(str(exc)) from None
+    prices = load_prices(args.prices)
+    if args.max_cost_usd is not None and estimated_cost(prices, model, 0, 0) is None:
+        raise SystemExit(f"--max-cost-usd needs a price for {model!r}: add one to PRICES in "
+                         "bench/config.py or pass --prices FILE")
     return RunConfig(
         systems=systems, provider=args.provider, model=model,
         base_url=(args.base_url or os.environ.get(BASE_URL_ENV, "").strip() or None)
@@ -719,7 +789,7 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         omit_temperature=args.omit_temperature,
         route_json_mode=not args.no_route_json_mode, allow_open_task=args.open_task,
         fake_rate=args.fake_hallucination_rate, fake_mode=args.fake_mode,
-        fake_seed=args.fake_seed, prices=load_prices(args.prices))
+        fake_seed=args.fake_seed, prices=prices, max_cost_usd=args.max_cost_usd)
 
 
 def main(argv: Sequence[str] | None = None, *,
@@ -745,7 +815,13 @@ def main(argv: Sequence[str] | None = None, *,
         raise SystemExit(f"--resume: there is no {_shown(journal.path)} to finish")
     print(f"journal: {_shown(journal.path)} (if the run stops, the same command with --resume "
           "finishes it)")
-    results = run_benchmark(config, journal)
+    try:
+        results = run_benchmark(config, journal)
+    except CostCapReached as stop:
+        print(f"STOPPED: {stop}. The finished question runs are in {_shown(journal.path)}; to go "
+              "on, run the same command with --resume and a higher --max-cost-usd.",
+              file=sys.stderr)
+        return COST_CAP
     write_results(results, path, secrets_in_env())
     from .report import degraded_warning, render
 
