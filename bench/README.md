@@ -25,6 +25,9 @@ uv run python -m bench.run --system all --provider mock
 # render any result file
 uv run python -m bench.report bench/results/<file>.json
 
+# several result files, one model each, side by side
+uv run python -m bench.report bench/results/<model a>.json bench/results/<model b>.json
+
 # budget for a real run (prices: bench/config.py PRICES or --prices FILE)
 uv run python -m bench.estimate --models <model id> --repeats <n>
 
@@ -348,6 +351,19 @@ latency, per-call usage, tool calls or routing decision). The writer scrubs the 
 from the text before writing, as a second line of defense; no field ever holds it. Next to each
 result file is its journal (`<name>.records.jsonl`, scrubbed the same way): the run's identity,
 then one line per question run with its records.
+
+## Comparing models
+
+`bench.report` with several result files (each one model's complete run) writes one comparison
+instead of one report: a table of the runs (file, model id, the model the replies named, date,
+commit, question-set digest, questions run, repeats, retries, degraded), then Correct,
+Wrong-number and Abstain per system with one column per model, then B seen − A, B text − A and
+C − A per model with their paired intervals. Every interval is computed within its own run.
+When the runs differ in question-set digest, commit (an uncommitted working tree counts as
+different) or the questions they ran, the tables are still printed, under a banner that names
+each value and the runs that have it. Dry runs and degraded runs are named in banners too.
+Nothing in the comparison tests one model against another: it lines up each model's own A-to-B
+gap. With one file, `bench.report` writes the single-run report as before.
 
 ## Budget
 

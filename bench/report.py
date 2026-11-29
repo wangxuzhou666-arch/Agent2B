@@ -3,12 +3,16 @@
 The headline row for twotrack is "what the user sees" (narration plus the figures and table the
 console shows); the narration-only row sits right under it so the two can be compared. A run in
 which a model call failed opens with a DEGRADED banner and marks each view it touched.
+
+Several result files (``python -m bench.report a.json b.json``), one model each, render as one
+side-by-side comparison; runs whose question set, commit or questions differ are flagged above
+the tables.
 """
 
 import argparse
 import json
 import sys
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -441,14 +445,190 @@ def render(results: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------- several runs side by side
+
+
+class Run:
+    """One result file in a comparison: its file name, meta, summary and records by view."""
+
+    def __init__(self, name: str, results: Mapping[str, Any]) -> None:
+        self.name = name
+        self.meta = results["meta"]
+        self.summary = results.get("summary") or summarize(results["records"])
+        self.records = by_view(results["records"])
+        self.questions = sorted({r["item_id"] for r in results["records"]})
+
+
+def run_labels(runs: Sequence[Run]) -> list[str]:
+    """A column name per run: its model id, with the run number when two runs share one."""
+    models = [run.meta["model"] for run in runs]
+    return [model if models.count(model) == 1 else f"{model} (run {i})"
+            for i, model in enumerate(models, 1)]
+
+
+def _runs_text(numbers: Sequence[int], labels: Sequence[str]) -> str:
+    named = ", ".join(f"`{labels[i - 1]}`" for i in numbers)
+    if len(numbers) == 1:
+        return f"run {numbers[0]} ({named})"
+    listed = ", ".join(str(i) for i in numbers[:-1]) + f" and {numbers[-1]}"
+    return f"runs {listed} ({named})"
+
+
+def _commit(meta: Mapping[str, Any]) -> str:
+    git = meta.get("git") or {}
+    return (f"`{git.get('commit', 'unknown')[:12]}`"
+            f"{' (uncommitted changes)' if git.get('dirty') else ''}")
+
+
+def _questions_run(run: Run) -> str:
+    qs = run.meta["question_set"]
+    filters = {k: v for k, v in (qs.get("filters") or {}).items() if v}
+    named = "; ".join(f"{k} {v}" for k, v in filters.items())
+    return f"{qs['run']} of {qs['total']}" + (f" ({named})" if named else "")
+
+
+def _digest(run: Run) -> str:
+    return f"`{run.meta['question_set']['digest']}`"
+
+
+# What has to be the same for two runs to be compared column by column: (what, how it is
+# shown, what is compared). The questions run are compared by id, not by count.
+LIKE_FOR_LIKE: tuple[tuple[str, Callable[[Run], str], Callable[[Run], Any]], ...] = (
+    ("question-set digest", _digest, _digest),
+    ("commit", lambda run: _commit(run.meta), lambda run: _commit(run.meta)),
+    ("questions run", _questions_run, lambda run: tuple(run.questions)),
+)
+
+
+def mismatches(runs: Sequence[Run], labels: Sequence[str]) -> list[str]:
+    """One line per property in ``LIKE_FOR_LIKE`` that differs between runs, naming which
+    runs have which value."""
+    lines = []
+    for what, shown, key in LIKE_FOR_LIKE:
+        groups: dict[Any, list[int]] = {}
+        for i, run in enumerate(runs, 1):
+            groups.setdefault(key(run), []).append(i)
+        if len(groups) > 1:
+            lines.append(f"{what}: " + "; ".join(
+                f"{shown(runs[numbers[0] - 1])} in {_runs_text(numbers, labels)}"
+                for numbers in groups.values()))
+    return lines
+
+
+def _date(meta: Mapping[str, Any]) -> str:
+    started, finished = meta["started_at"][:10], meta["finished_at"][:10]
+    return started if started == finished else f"{started} → {finished}"
+
+
+def _served(meta: Mapping[str, Any]) -> str:
+    models = meta.get("server_models")
+    if models is None:  # a result file from before the harness recorded it
+        return "—"
+    return ", ".join(f"`{model}` ({calls})" for model, calls in models.items()) or "none"
+
+
+def _retries(meta: Mapping[str, Any]) -> str:
+    counts = meta.get("retries")
+    return "—" if counts is None else str(counts["retries"])  # None: from before retries
+
+
+def runs_table(runs: Sequence[Run]) -> list[str]:
+    lines = ["| Run | File | Model id | Model named in the replies (calls) | Date | Commit "
+             "| Question set | Questions | Repeats | Retries | Degraded |",
+             "|---:|---|---|---|---|---|---|---|---:|---:|---|"]
+    for i, run in enumerate(runs, 1):
+        meta = run.meta
+        degraded = (f"yes ({meta.get('failed_calls', 0)} failed calls)"
+                    if meta.get("degraded") else "no")
+        lines.append(
+            f"| {i} | `{run.name}` | `{meta['model']}` | {_served(meta)} | {_date(meta)} | "
+            f"{_commit(meta)} | `{meta['question_set']['digest']}` | {_questions_run(run)} | "
+            f"{meta['repeats']} | {_retries(meta)} | {degraded} |")
+    return lines
+
+
+def rates_table(runs: Sequence[Run], labels: Sequence[str]) -> list[str]:
+    lines = ["| System | Rate | " + " | ".join(labels) + " |",
+             "|---|---|" + "---:|" * len(runs)]
+    for view in VIEWS:
+        if not any(view in run.summary for run in runs):
+            continue
+        for rate, label in COMPARED_RATES:
+            cells = []
+            for run in runs:
+                block = run.summary.get(view)
+                cells.append(_pct_ci(block[rate], block["n"], run.records[view], rate)
+                             if block else "—")
+            lines.append(f"| {VIEW_LABELS[view]} | {label} | " + " | ".join(cells) + " |")
+    return lines
+
+
+def differences_table(runs: Sequence[Run], labels: Sequence[str]) -> list[str]:
+    lines = ["| Comparison | Rate | " + " | ".join(labels) + " |",
+             "|---|---|" + "---:|" * len(runs)]
+    for view, base in COMPARISONS:
+        for rate, label in COMPARED_RATES:
+            cells = [_points(paired_difference(run.records[view], run.records[base], rate))
+                     if run.records.get(view) and run.records.get(base) else "—"
+                     for run in runs]
+            lines.append(f"| {_short(view)} − {_short(base)} | {label} | "
+                         + " | ".join(cells) + " |")
+    return lines
+
+
+COMPARISON_NOTE = (
+    "Every interval is computed within one run, with the question as the unit: Wilson for a "
+    "run with one repeat; for a run with more, a cluster bootstrap over its questions, each "
+    f"drawn question bringing all of its repeats ({BOOTSTRAP_RESAMPLES:,} resamples, seed "
+    f"{BOOTSTRAP_SEED}, 2.5th to 97.5th percentile; Wilson on the questions where every answer "
+    "agrees). A difference is that system's rate minus A's on the same questions of the same "
+    "run, in percentage points, with a paired bootstrap interval over those questions. "
+    "Nothing here tests one model against another; whether two columns' brackets overlap is "
+    "not such a test.")
+
+
+def render_comparison(named: Sequence[tuple[str, Mapping[str, Any]]]) -> str:
+    """Several result files, one model each, side by side. Runs that did not measure the same
+    thing are still shown, under a banner that says how they differ."""
+    runs = [Run(name, results) for name, results in named]
+    labels = run_labels(runs)
+    lines = ["# Wrong-number benchmark: model comparison", ""]
+    mock = [i for i, run in enumerate(runs, 1) if run.meta["provider"] == "mock"]
+    if mock:
+        lines += [f"> **DRY RUN** in {_runs_text(mock, labels)}: a scripted fake and the mock "
+                  "provider, not a model. Those numbers test the harness only and must not be "
+                  "quoted.", ""]
+    degraded = [i for i, run in enumerate(runs, 1) if run.meta.get("degraded")]
+    if degraded:
+        lines += [f"> **DEGRADED** {_runs_text(degraded, labels)}: model calls failed and "
+                  "answers fell back, so those numbers must not be quoted. Each run's own "
+                  "report lists the failed calls.", ""]
+    problems = mismatches(runs, labels)
+    if problems:
+        lines += ["> **NOT LIKE FOR LIKE.** These runs did not measure the same thing, so a "
+                  "difference between their columns can come from that and not from the "
+                  "model. They differ in:", ">",
+                  *(f"> - {problem}" for problem in problems), ""]
+    lines += ["## Runs", "", *runs_table(runs), "",
+              "## Rates", "", *rates_table(runs, labels), "",
+              "## Differences against A (same questions)", "",
+              *differences_table(runs, labels), "", COMPARISON_NOTE, "",
+              "Each run in full: `uv run python -m bench.report <file>`. Definitions, question "
+              "set and threats to validity: `bench/README.md`."]
+    return "\n".join(lines)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m bench.report",
                                      description="Render a benchmark result as markdown.")
-    parser.add_argument("result", help="a result JSON file from bench.run")
+    parser.add_argument("result", nargs="+",
+                        help="a result JSON file from bench.run; several (one per model) "
+                             "render a side-by-side comparison")
     parser.add_argument("--out", default=None, help="write the markdown here")
     args = parser.parse_args(argv)
-    results = json.loads(Path(args.result).read_text(encoding="utf-8"))
-    text = render(results)
+    loaded = [(Path(path).name, json.loads(Path(path).read_text(encoding="utf-8")))
+              for path in args.result]
+    text = render(loaded[0][1]) if len(loaded) == 1 else render_comparison(loaded)
     if args.out:
         Path(args.out).write_text(text + "\n", encoding="utf-8")
     else:
