@@ -51,6 +51,11 @@ from .questions import CATEGORIES, Expected, ExpectedText, Item, parse_locator, 
 Role = Literal["expected", "echo", "supported", "unsupported"]
 Outcome = Literal["correct", "wrong_number", "abstained", "incomplete", "answered"]
 
+# The rules this module applies, by version: a result file records the version that scored it
+# (``meta.scorer_version``), and a journal is resumed only under the version that wrote it.
+#   1  the rules up to commit a5502f8
+SCORER_VERSION = "1"
+
 MAX_GROUPS = 200  # group-by columns with more distinct values than this are not grouped
 MAX_ROWS_PAIRWISE = 5  # within-row arithmetic is credited for results this short
 _DIGITS = re.compile(r"\d+(?:\.\d+)?")
@@ -219,12 +224,19 @@ def text_numbers(texts: Iterable[str]) -> list[float]:
 
 
 class Evidence:
-    """The tool outputs one run saw, kept per tool so a match can be traced to its source."""
+    """The tool outputs one run saw, kept per tool so a match can be traced to its source.
+
+    ``literal`` holds the numbers the outputs state as numbers (cells, aggregates, row counts),
+    so a supported number can say whether an output states it or the pool derived it; ``empty``
+    says that the run got results and every one of them matched no rows."""
 
     def __init__(self, outputs: Iterable[tuple[str, Pool]] = (),
-                 extra: Pool | None = None) -> None:
+                 extra: Pool | None = None, *, literal: Pool | None = None,
+                 empty: bool = False) -> None:
         self.outputs = list(outputs)
         self.extra = extra or Pool()
+        self.literal = literal or Pool()
+        self.empty = empty
 
     def backs(self, number: WrittenNumber) -> bool:
         return self.extra.backs(number) or any(p.backs(number) for _, p in self.outputs)

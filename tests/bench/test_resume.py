@@ -7,6 +7,7 @@ import json
 
 import pytest
 from bench.run import Journal, journal_path, main, run_baseline
+from bench.score import SCORER_VERSION
 
 LIMIT, REPEATS = 6, 2
 UNITS = LIMIT * REPEATS * 2  # question runs: the baseline (A and C) and twotrack (B) each
@@ -115,6 +116,28 @@ def test_a_journal_is_not_resumed_under_another_configuration(change, named, tmp
     assert message.startswith("refusing to resume result.records.jsonl: ")
     assert f"{named} is " in message
     assert journal_path(out).read_bytes() == before  # nothing was added to it
+
+
+def test_a_journal_scored_by_another_scorer_version_is_not_resumed(tmp_path, monkeypatch):
+    out = tmp_path / "result.json"
+    assert main(dry_run(out)) == 0
+    monkeypatch.setattr("bench.run.SCORER_VERSION", "next")
+    with pytest.raises(SystemExit) as refused:
+        main(dry_run(out, "--resume"))
+    assert (f"scorer_version is {SCORER_VERSION!r} in the journal and 'next' now"
+            in str(refused.value.code))
+
+
+def test_the_journal_holds_the_evidence_the_result_file_holds(uninterrupted):
+    def key(record):
+        return record["view"], record["item_id"], record["repeat"]
+
+    whole = json.loads(uninterrupted.read_text(encoding="utf-8"))
+    journaled = {key(r): r for line in journal_lines(uninterrupted)[1:]
+                 for r in json.loads(line)["records"]}
+    assert len(journaled) == len(whole["records"])
+    for record in whole["records"]:
+        assert record["evidence"] and journaled[key(record)]["evidence"] == record["evidence"]
 
 
 def test_a_journal_is_not_resumed_on_another_question_set(tmp_path):

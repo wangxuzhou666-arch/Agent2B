@@ -14,6 +14,7 @@ C isolates the lock from the architecture: A's answer, locked against every numb
 A's own tool outputs (rows included), with the product's fallback text when nothing survives.
 """
 
+import hashlib
 import json
 import time
 from collections.abc import Callable
@@ -28,7 +29,7 @@ from twotrack.providers.base import Provider
 
 from .baseline import BaselineRun
 from .questions import Item
-from .score import Evidence, Pool, View, is_number, result_numbers, text_numbers
+from .score import is_number
 from .world import World
 
 # ---------------------------------------------------------------- B: twotrack
@@ -57,30 +58,11 @@ def run_twotrack(engine: Engine, world: World, question: str, *,
     return TwotrackRun(response, _ms(clock() - started), response.error)
 
 
-def _result_tool(response: QueryResponse) -> str | None:
+def result_tool(response: QueryResponse) -> str | None:
+    """The target whose result the answer shows, else the one the decision named."""
     if response.provenance is not None:
         return response.provenance.tool
     return response.decision.target if response.decision is not None else None
-
-
-def twotrack_evidence(response: QueryResponse | None) -> Evidence:
-    if response is None or (response.provenance is None and not response.rows
-                            and not response.aggregates):
-        return Evidence()
-    row_count = response.provenance.row_count if response.provenance else len(response.rows)
-    pool = Pool(result_numbers(response.rows, response.aggregates, row_count))
-    return Evidence([(_result_tool(response) or "unknown", pool)])
-
-
-def twotrack_views(response: QueryResponse | None) -> dict[str, View]:
-    """``B_seen``: narration + aggregates + table (via locators); ``B_text``: narration only."""
-    if response is None:
-        return {"B_seen": View(text=""), "B_text": View(text="")}
-    aggregates = {k: float(v) for k, v in response.aggregates.items() if is_number(v)}
-    return {"B_seen": View(text=response.answer, aggregates=aggregates,
-                           rows=list(response.rows), use_locators=True,
-                           tool=_result_tool(response)),
-            "B_text": View(text=response.answer)}
 
 
 def _understand(trace: list[TraceStep]) -> dict[str, Any]:
@@ -101,7 +83,10 @@ def twotrack_detail(response: QueryResponse | None) -> dict[str, Any]:
             "kind": decision.kind.value, "target": decision.target,
             "params": dict(decision.params), "source": decision.source.value,
             "confidence": round(decision.confidence, 3),
-            "clarify_options": list(decision.clarify_options)},
+            "clarify_options": list(decision.clarify_options),
+            # the scope guard asked back: the target cannot apply a filter the question names
+            "scope_guard": decision.kind.value == "clarify" and decision.scope is not None
+            and bool(decision.scope.choices)},
         "rule_strength": rule.get("strength") if isinstance(rule, dict) else None,
         "answer_source": response.answer_source,
         "narrative_stripped": response.narrative_stripped,
@@ -134,12 +119,6 @@ def routed_ok(item: Item, response: QueryResponse | None, *,
 
 
 # ---------------------------------------------------------------- A evidence and C: the lock
-
-
-def baseline_evidence(run: BaselineRun) -> Evidence:
-    outputs = [(name, Pool(result_numbers(r.rows, r.aggregates, r.provenance.row_count)))
-               for name, r in run.results]
-    return Evidence(outputs, Pool(text_numbers(run.payloads)))
 
 
 def literal_numbers(payloads: list[str]) -> list[float]:
@@ -181,9 +160,17 @@ def ablate(run: BaselineRun) -> AblationRun:
 
 
 def baseline_detail(run: BaselineRun) -> dict[str, Any]:
+    """The loop's turns and calls; ``payload_digest`` fingerprints the payload stored in the
+    record's evidence (``bench.evidence``)."""
     return {"turns": run.turns, "stop": run.stop,
             "tool_calls": [{"name": c.name, "arguments": c.arguments, "status": c.status,
-                            "payload_chars": c.payload_chars} for c in run.calls]}
+                            "payload_chars": c.payload_chars,
+                            "payload_digest": payload_digest(payload)}
+                           for c, payload in zip(run.calls, run.payloads, strict=True)]}
+
+
+def payload_digest(payload: str) -> str:
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
 
 
 def tool_hit(item: Item, run: BaselineRun) -> bool | None:

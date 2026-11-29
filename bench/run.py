@@ -86,22 +86,27 @@ from .config import (
     estimated_cost,
     load_prices,
 )
+from .evidence import (
+    baseline_evidence,
+    digest,
+    evidence_of,
+    stored,
+    twotrack_evidence,
+    view_of,
+)
 from .fake_llm import MODES, ScriptedLLM
 from .metering import MeteredClient
 from .questions import CATEGORIES, Item, build_questions, composition, question_digest
-from .score import View, score, summarize
+from .score import SCORER_VERSION, View, score, summarize
 from .systems import (
     ablate,
     baseline_detail,
-    baseline_evidence,
     make_engine,
     model_errors_of,
     routed_ok,
     run_twotrack,
     tool_hit,
     twotrack_detail,
-    twotrack_evidence,
-    twotrack_views,
 )
 from .world import World, build_world, data_digest
 
@@ -225,15 +230,18 @@ def _tokens(calls: list[dict[str, Any]], shared_with: str | None = None) -> dict
 
 def _record(view: str, item: Item, repeat: int, shown: View, result: Any, *,
             latency_ms: float | None, calls: list[dict[str, Any]], error: str | None,
-            detail: dict[str, Any], routed: bool | None = None, hit: bool | None = None,
-            shared_with: str | None = None,
+            detail: dict[str, Any], evidence: dict[str, Any], routed: bool | None = None,
+            hit: bool | None = None, shared_with: str | None = None,
             model_errors: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """One view's answer to one question in one repeat. ``evidence`` is what it was scored
+    from (``bench.evidence``), or ``{"shared_with": <view>}`` when another record of the same
+    question run holds it."""
     record = {"view": view, "system": view[0], "item_id": item.id, "repeat": repeat,
               "category": item.category, "lang": item.lang, "answerable": item.answerable,
               "tags": list(item.tags), "question": item.text, "answer": shown.text,
               "score": result.model_dump(mode="json"), "latency_ms": latency_ms,
               "tokens": _tokens(calls, shared_with), "calls": calls, "error": error,
-              "routed_ok": routed, "tool_hit": hit, "detail": detail}
+              "routed_ok": routed, "tool_hit": hit, "detail": detail, "evidence": evidence}
     if model_errors:  # only when a call failed, as twotrack's trace lists them
         record["model_errors"] = model_errors
     return record
@@ -304,25 +312,29 @@ def run_baseline_system(config: RunConfig, items: list[Item], repeat: int,
                                temperature=baseline_temperature(config), clock=config.clock)
             calls = [c.as_dict() for c in metered.take()]
             latency = _latency(run.latency_ms, calls)
-            evidence = baseline_evidence(run)
+            # scored from the evidence as the record stores it, as a re-score reads it
+            stored_evidence = stored(baseline_evidence(run))
+            evidence = evidence_of(stored_evidence)
             hit = tool_hit(item, run)
             records = []
             if "A" in config.systems:
-                shown = View(text=run.answer)
+                shown = view_of("A", run.answer, stored_evidence)
                 records.append(_record("A", item, repeat, shown, score(item, shown, evidence),
                                        latency_ms=latency, calls=calls, error=run.error,
-                                       detail=baseline_detail(run), hit=hit,
+                                       detail=baseline_detail(run),
+                                       evidence=stored_evidence, hit=hit,
                                        model_errors=run.failures))
             if "C" in config.systems:
                 ablation = ablate(run)
-                shown = View(text=ablation.answer)
+                shown = view_of("C", ablation.answer, stored_evidence)
+                shared = "A" if "A" in config.systems else None
                 records.append(_record(
                     "C", item, repeat, shown, score(item, shown, evidence),
                     latency_ms=latency, calls=calls, error=run.error,
                     detail={"stripped": ablation.stripped,
                             "allowed_numbers": ablation.allowed_count},
-                    hit=hit, shared_with="A" if "A" in config.systems else None,
-                    model_errors=run.failures))
+                    evidence={"shared_with": shared} if shared else stored_evidence,
+                    hit=hit, shared_with=shared, model_errors=run.failures))
             finish(_unit("baseline", item, repeat, records,
                          [{"system": "A", **f} for f in run.failures], before, world))
     finally:
@@ -351,17 +363,22 @@ def run_twotrack_system(config: RunConfig, items: list[Item], repeat: int,
             run = run_twotrack(engine, world, item.text, clock=config.clock)
             calls = [c.as_dict() for c in metered.take()] if metered else []
             errors = model_errors_of(run.response)
-            evidence = twotrack_evidence(run.response)
-            views = twotrack_views(run.response)
+            stored_evidence = stored(twotrack_evidence(run.response))
+            evidence = evidence_of(stored_evidence)
+            answer = run.response.answer if run.response is not None else ""
             detail = {**twotrack_detail(run.response),
-                      "routed_strict": routed_ok(item, run.response, strict=True)}
+                      "routed_strict": routed_ok(item, run.response, strict=True),
+                      "result_digest": digest(stored_evidence["result"])}
             routed = routed_ok(item, run.response)
-            records = [_record(name, item, repeat, views[name],
-                               score(item, views[name], evidence),
-                               latency_ms=_latency(run.latency_ms, calls), calls=calls,
-                               error=run.error, detail=detail, routed=routed,
-                               model_errors=errors)
-                       for name in ("B_seen", "B_text")]
+            records = []
+            for name in ("B_seen", "B_text"):
+                shown = view_of(name, answer, stored_evidence)
+                records.append(_record(
+                    name, item, repeat, shown, score(item, shown, evidence),
+                    latency_ms=_latency(run.latency_ms, calls), calls=calls, error=run.error,
+                    detail=detail, routed=routed, model_errors=errors,
+                    evidence=(stored_evidence if name == "B_seen"
+                              else {"shared_with": "B_seen"})))
             finish(_unit("twotrack", item, repeat, records,
                          [{"system": "B", **e} for e in errors], before, world))
     finally:
@@ -408,6 +425,7 @@ def run_identity(config: RunConfig, all_items: list[Item], items: list[Item]) ->
     only by a run with exactly this identity (as JSON reads it back, so tuples are lists)."""
     identity = {
         "harness_version": HARNESS_VERSION,
+        "scorer_version": SCORER_VERSION,
         "provider": config.provider,
         "model": config.model,
         "endpoint_host": endpoint_host(config.base_url, config.provider),
@@ -598,6 +616,8 @@ def results_of(config: RunConfig, all_items: list[Item], items: list[Item],
     unchanged = all(unit["data"]["before"] == unit["data"]["after"] for unit in units)
     meta = {
         "harness_version": HARNESS_VERSION,
+        # the scorer rules that scored the records (bench.score.SCORER_VERSION)
+        "scorer_version": SCORER_VERSION,
         "started_at": started,
         "finished_at": _now(),
         "provider": config.provider,
