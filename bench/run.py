@@ -28,8 +28,16 @@ product's 10 s.
 A model call that fails (an HTTP error, a timeout, an unparseable reply) degrades the run: the
 answers that needed it fell back, so its numbers are not a clean result. The result file says
 so (``meta.degraded``, ``meta.failed_calls``), the report opens with a banner, and the exit code
-is 3. Exit codes: 0 a clean run; 1 a setting is missing or malformed; 2 bad arguments, or a real
-run without ``--confirm`` (nothing was called); 3 a degraded run.
+is 3.
+
+Each question run (one system, one question, one repeat) is appended to a journal next to the
+result file as soon as it finishes (``run.json`` -> ``run.records.jsonl``). A run that stopped
+is finished by the same command with ``--resume``: the journal's identity (``run_identity``)
+must match this run's, the question runs it holds are skipped, and the result file is built
+from it the way an uninterrupted run's is.
+
+Exit codes: 0 a clean run; 1 a setting is missing or malformed, or a resume is refused; 2 bad
+arguments, or a real run without ``--confirm`` (nothing was called); 3 a degraded run.
 """
 
 import argparse
@@ -40,7 +48,7 @@ import re
 import subprocess
 import sys
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -81,7 +89,7 @@ from .systems import (
     twotrack_evidence,
     twotrack_views,
 )
-from .world import build_world, data_digest
+from .world import World, build_world, data_digest
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -230,11 +238,26 @@ def _client(config: RunConfig, system: str) -> Any:
 # ---------------------------------------------------------------- systems
 
 
+# A question run: one system ("baseline" for A and C, "twotrack" for B) on one question in one
+# repeat. ``finish`` gets each as a dict: the records it scored, its failed model calls (each
+# once, though C's records carry A's calls and B_text's B_seen's) and the data digests of its
+# world before the repeat and after this question.
+Finish = Callable[[dict[str, Any]], None]
+
+
+def _unit(system: str, item: Item, repeat: int, records: list[dict[str, Any]],
+          failures: list[dict[str, Any]], before: str, world: World) -> dict[str, Any]:
+    return {"system": system, "item_id": item.id, "repeat": repeat, "records": records,
+            "failures": failures, "data": {"before": before, "after": data_digest(world)}}
+
+
+def _key(unit: Mapping[str, Any]) -> tuple[str, str, int]:
+    return unit["system"], unit["item_id"], unit["repeat"]
+
+
 def run_baseline_system(config: RunConfig, items: list[Item], repeat: int,
-                        records: list[dict[str, Any]],
-                        failures: list[dict[str, Any]]) -> dict[str, Any]:
-    """A and C over one repeat. Each failed model call goes into ``failures`` once, though
-    both views' records carry it (C reuses A's calls)."""
+                        finish: Finish) -> None:
+    """A and C over one repeat's items."""
     world = build_world()
     before = data_digest(world)
     raw = _client(config, "A")
@@ -247,9 +270,9 @@ def run_baseline_system(config: RunConfig, items: list[Item], repeat: int,
                                max_turns=config.max_turns, timeout=config.timeout,
                                temperature=baseline_temperature(config))
             calls = [c.as_dict() for c in metered.take()]
-            failures.extend({"system": "A", **f} for f in run.failures)
             evidence = baseline_evidence(run)
             hit = tool_hit(item, run)
+            records = []
             if "A" in config.systems:
                 shown = View(text=run.answer)
                 records.append(_record("A", item, repeat, shown, score(item, shown, evidence),
@@ -266,17 +289,15 @@ def run_baseline_system(config: RunConfig, items: list[Item], repeat: int,
                             "allowed_numbers": ablation.allowed_count},
                     hit=hit, shared_with="A" if "A" in config.systems else None,
                     model_errors=run.failures))
-        after = data_digest(world)
+            finish(_unit("baseline", item, repeat, records,
+                         [{"system": "A", **f} for f in run.failures], before, world))
     finally:
         world.close()
-    return {"before": before, "after": after}
 
 
 def run_twotrack_system(config: RunConfig, items: list[Item], repeat: int,
-                        records: list[dict[str, Any]],
-                        failures: list[dict[str, Any]]) -> dict[str, Any]:
-    """B over one repeat, scored twice (B_seen, B_text); each failed model call goes into
-    ``failures`` once."""
+                        finish: Finish) -> None:
+    """B over one repeat's items, scored twice (B_seen, B_text)."""
     world = build_world()
     before = data_digest(world)
     metered = None
@@ -296,24 +317,144 @@ def run_twotrack_system(config: RunConfig, items: list[Item], repeat: int,
             run = run_twotrack(engine, world, item.text)
             calls = [c.as_dict() for c in metered.take()] if metered else []
             errors = model_errors_of(run.response)
-            failures.extend({"system": "B", **e} for e in errors)
             evidence = twotrack_evidence(run.response)
             views = twotrack_views(run.response)
             detail = {**twotrack_detail(run.response),
                       "routed_strict": routed_ok(item, run.response, strict=True)}
             routed = routed_ok(item, run.response)
-            for name in ("B_seen", "B_text"):
-                records.append(_record(name, item, repeat, views[name],
-                                       score(item, views[name], evidence),
-                                       latency_ms=run.latency_ms, calls=calls, error=run.error,
-                                       detail=detail, routed=routed, model_errors=errors))
-        after = data_digest(world)
+            records = [_record(name, item, repeat, views[name],
+                               score(item, views[name], evidence),
+                               latency_ms=run.latency_ms, calls=calls, error=run.error,
+                               detail=detail, routed=routed, model_errors=errors)
+                       for name in ("B_seen", "B_text")]
+            finish(_unit("twotrack", item, repeat, records,
+                         [{"system": "B", **e} for e in errors], before, world))
     finally:
         world.close()
-    return {"before": before, "after": after}
 
 
-def run_benchmark(config: RunConfig) -> dict[str, Any]:
+RUNNERS: dict[str, Callable[[RunConfig, list[Item], int, Finish], None]] = {
+    "baseline": run_baseline_system, "twotrack": run_twotrack_system}
+
+
+def run_order(config: RunConfig) -> list[str]:
+    """The systems of one repeat, in the order they run: the baseline (A, and C from its
+    answers), then twotrack (B)."""
+    wanted = set(config.systems)
+    return [system for system, views in (("baseline", {"A", "C"}), ("twotrack", {"B"}))
+            if views & wanted]
+
+
+def settings_of(config: RunConfig) -> dict[str, Any]:
+    return {"max_turns": config.max_turns,
+            # every call but twotrack's routing opinion: the baseline's turns and twotrack's
+            # narration (and chat and agent steps)
+            "timeout_s": config.timeout,
+            "narration_timeout_s": config.timeout,
+            "route_timeout_s": config.route_timeout,
+            "temperature": temperature_label(config),
+            "omit_temperature": config.omit_temperature,
+            "route_json_mode": config.route_json_mode,
+            "allow_open_task": config.allow_open_task,
+            "baseline_tool_output": "full JSON result including every row",
+            "principal_roles": ["operator"]}
+
+
+def fake_llm_of(config: RunConfig) -> dict[str, Any] | None:
+    if config.provider != "mock":
+        return None
+    return {"hallucination_rate": config.fake_rate, "mode": config.fake_mode,
+            "seed": config.fake_seed, "mock_hallucinated_number": config.mock_hallucinated_number}
+
+
+def run_identity(config: RunConfig, all_items: list[Item], items: list[Item]) -> dict[str, Any]:
+    """Everything a record depends on, flat so a mismatch can be named. A journal is resumed
+    only by a run with exactly this identity (as JSON reads it back, so tuples are lists)."""
+    identity = {
+        "harness_version": HARNESS_VERSION,
+        "provider": config.provider,
+        "model": config.model,
+        "endpoint_host": endpoint_host(config.base_url, config.provider),
+        "systems": sorted(config.systems),
+        "repeats": config.repeats,
+        "question_set.digest": question_digest(all_items),
+        "question_set.items": [item.id for item in items],
+        **{f"settings.{k}": v for k, v in settings_of(config).items()},
+        **{f"fake_llm.{k}": v for k, v in (fake_llm_of(config) or {}).items()},
+        **{f"git.{k}": v for k, v in git_info().items()},
+        "python": sys.version.split()[0],
+    }
+    return json.loads(json.dumps(identity))
+
+
+def resume_problems(saved: Mapping[str, Any], current: Mapping[str, Any]) -> list[str]:
+    """Why a journal's records must not be mixed with this run's: each identity entry that
+    differs, and a commit that does not pin the code (uncommitted changes, or no git)."""
+    problems = [f"{key} is {saved.get(key)!r} in the journal and {value!r} now"
+                for key, value in current.items() if saved.get(key) != value]
+    if current["git.dirty"] is not False:
+        problems.append("the working tree has uncommitted changes (or is not a git checkout), "
+                        "so the commit does not pin the code")
+    return problems
+
+
+class Journal:
+    """The run's records as they finish: a JSONL file next to the result file.
+
+    The first line holds the run's identity (``run_identity``) and start time; every further
+    line is one finished question run (see ``Finish``). Each line is scrubbed like the result
+    file and flushed as it is written, so a run that stops loses at most the question it was
+    running, and ``--resume`` finishes it.
+    """
+
+    def __init__(self, path: Path, secrets: Sequence[str] = ()) -> None:
+        self.path = path
+        self.secrets = tuple(secrets)
+
+    def open(self, identity: dict[str, Any], started: str
+             ) -> tuple[str, dict[tuple[str, str, int], dict[str, Any]]]:
+        """(the run's start time, the question runs it finished, by key). An empty journal is
+        started with ``identity``; one that holds records must hold this identity, or the run
+        stops and the file is left as it was.
+
+        A last line without its newline is what a stop in the middle of a write leaves: it is
+        cut off the file, so the next line starts clean, and its question runs again. Any
+        other line that is not JSON means the file was damaged some other way; nothing is
+        guessed."""
+        raw = self.path.read_bytes() if self.path.exists() else b""
+        *lines, tail = raw.split(b"\n")
+        entries = [self._entry(number, line) for number, line in enumerate(lines, 1)]
+        if entries:
+            problems = resume_problems(entries[0]["identity"], identity)
+            if problems:
+                raise SystemExit(f"refusing to resume {self.path.name}: {'; '.join(problems)}."
+                                 " Its records belong to another run; use another --out.")
+        if tail:
+            os.truncate(self.path, len(raw) - len(tail))
+            print(f"{self.path.name}: dropped an unfinished last line; that question runs "
+                  "again", file=sys.stderr)
+        if not entries:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.append({"identity": identity, "started_at": started})
+            return started, {}
+        return entries[0]["started_at"], {_key(unit): unit for unit in entries[1:]}
+
+    def append(self, entry: Mapping[str, Any]) -> None:
+        line = scrubbed(json.dumps(entry, ensure_ascii=False, default=str), self.secrets)
+        with self.path.open("a", encoding="utf-8") as journal:  # closing flushes the line
+            journal.write(line + "\n")
+
+    def _entry(self, number: int, line: bytes) -> dict[str, Any]:
+        try:
+            return json.loads(line)
+        except ValueError:
+            raise SystemExit(f"{self.path.name} line {number} is not JSON: the journal is "
+                             "damaged, so it cannot be resumed") from None
+
+
+def run_benchmark(config: RunConfig, journal: Journal | None = None) -> dict[str, Any]:
+    """Every question run the config asks for, then the result. With a journal, each one is
+    appended as it finishes, and the ones it already holds are not run again."""
     started = _now()
     world = build_world()
     try:
@@ -323,22 +464,45 @@ def run_benchmark(config: RunConfig) -> dict[str, Any]:
     items = select_items(all_items, config)
     if not items:
         raise ValueError("no question matches the filters")
-    records: list[dict[str, Any]] = []
-    failures: list[dict[str, Any]] = []  # every failed model call once: system, call, error
-    digests: dict[str, list[dict[str, Any]]] = {}
+    done: dict[tuple[str, str, int], dict[str, Any]] = {}
+    if journal is not None:
+        started, done = journal.open(run_identity(config, all_items, items), started)
+
+    def finish(unit: dict[str, Any]) -> None:
+        if journal is not None:
+            journal.append(unit)
+        done[_key(unit)] = unit
+
+    order = run_order(config)
     for repeat in range(config.repeats):
-        if {"A", "C"} & set(config.systems):
-            digests.setdefault("baseline", []).append(
-                run_baseline_system(config, items, repeat, records, failures))
-        if "B" in config.systems:
-            digests.setdefault("twotrack", []).append(
-                run_twotrack_system(config, items, repeat, records, failures))
+        for system in order:
+            todo = [item for item in items if (system, item.id, repeat) not in done]
+            if todo:
+                RUNNERS[system](config, todo, repeat, finish)
+    units = [done[(system, item.id, repeat)]
+             for repeat in range(config.repeats) for system in order for item in items]
+    return results_of(config, all_items, items, units, started)
+
+
+def results_of(config: RunConfig, all_items: list[Item], items: list[Item],
+               units: list[dict[str, Any]], started: str) -> dict[str, Any]:
+    """The result file from every question run in run order, however many sessions ran them."""
+    records = [record for unit in units for record in unit["records"]]
+    failures = [failure for unit in units for failure in unit["failures"]]
     summary = summarize(records)
     for view, block in summary.items():
         block["cost_usd"] = estimated_cost(config.prices, config.model, block["prompt_tokens"],
                                            block["completion_tokens"])
         block["cost_shared_with_A"] = view == "C" and "A" in config.systems
-    unchanged = all(d["before"] == d["after"] for runs in digests.values() for d in runs)
+    # per system and repeat: a freshly seeded world, and the data after its last question;
+    # "unchanged" checks every question, since a resumed repeat ran in more than one world
+    digests: dict[str, list[dict[str, str]]] = {}
+    for system in run_order(config):
+        for repeat in range(config.repeats):
+            mine = [u for u in units if (u["system"], u["repeat"]) == (system, repeat)]
+            digests.setdefault(system, []).append(
+                {"before": mine[0]["data"]["before"], "after": mine[-1]["data"]["after"]})
+    unchanged = all(unit["data"]["before"] == unit["data"]["after"] for unit in units)
     meta = {
         "harness_version": HARNESS_VERSION,
         "started_at": started,
@@ -360,22 +524,8 @@ def run_benchmark(config: RunConfig) -> dict[str, Any]:
                          "run": len(items), "composition": composition(items),
                          "filters": {"limit": config.limit, "ids": list(config.ids),
                                      "category": config.category, "lang": config.lang}},
-        "settings": {"max_turns": config.max_turns,
-                     # every call but twotrack's routing opinion: the baseline's turns and
-                     # twotrack's narration (and chat and agent steps)
-                     "timeout_s": config.timeout,
-                     "narration_timeout_s": config.timeout,
-                     "route_timeout_s": config.route_timeout,
-                     "temperature": temperature_label(config),
-                     "omit_temperature": config.omit_temperature,
-                     "route_json_mode": config.route_json_mode,
-                     "allow_open_task": config.allow_open_task,
-                     "baseline_tool_output": "full JSON result including every row",
-                     "principal_roles": ["operator"]},
-        "fake_llm": ({"hallucination_rate": config.fake_rate, "mode": config.fake_mode,
-                      "seed": config.fake_seed,
-                      "mock_hallucinated_number": config.mock_hallucinated_number}
-                     if config.provider == "mock" else None),
+        "settings": settings_of(config),
+        "fake_llm": fake_llm_of(config),
         "git": git_info(),
         "python": sys.version.split()[0],
     }
@@ -390,20 +540,33 @@ def secrets_in_env() -> list[str]:
     return [value] if len(value) >= 4 else []
 
 
-def dump_results(results: dict[str, Any], secrets: Sequence[str] = ()) -> str:
-    """JSON text of a result, with any secret value scrubbed (defense in depth: no field is
-    ever meant to hold one)."""
-    text = json.dumps(results, ensure_ascii=False, indent=1, default=str)
+def scrubbed(text: str, secrets: Sequence[str]) -> str:
+    """``text`` with every secret value replaced (defense in depth: no field is ever meant to
+    hold one)."""
     for secret in secrets:
         if secret:
             text = text.replace(secret, "[REDACTED]")
     return text
 
 
+def dump_results(results: dict[str, Any], secrets: Sequence[str] = ()) -> str:
+    """JSON text of a result, scrubbed."""
+    return scrubbed(json.dumps(results, ensure_ascii=False, indent=1, default=str), secrets)
+
+
 def default_out(config: RunConfig) -> Path:
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     model = re.sub(r"[^A-Za-z0-9._-]+", "_", config.model)[:60]
     return RESULTS_DIR / f"{stamp}-{config.provider}-{model}.json"
+
+
+def journal_path(out: Path) -> Path:
+    """The journal of a result file: ``run.json`` -> ``run.records.jsonl``."""
+    return out.with_suffix(".records.jsonl")
+
+
+def _shown(path: Path) -> Path | str:
+    return path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path.name
 
 
 def write_results(results: dict[str, Any], path: Path, secrets: Sequence[str] = ()) -> Path:
@@ -470,11 +633,18 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--fake-mode", choices=MODES, default="append")
     parser.add_argument("--fake-seed", type=int, default=7)
     parser.add_argument("--prices", default=None, help="JSON price table overriding config")
-    parser.add_argument("--out", default=None, help="result file (default bench/results/...)")
+    parser.add_argument("--out", default=None, help="result file (default bench/results/...); "
+                        "its journal is written next to it (run.json -> run.records.jsonl)")
+    parser.add_argument("--resume", action="store_true",
+                        help="finish the run whose journal is next to --out: same identity "
+                             "required, its question runs are skipped")
     parser.add_argument("--confirm", action="store_true",
                         help="required for --provider openai_compat: real calls cost money")
     parser.add_argument("--quiet", action="store_true", help="do not print the report")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.resume and not args.out:
+        parser.error("--resume needs --out: the result file of the run to finish")
+    return args
 
 
 def config_from_args(args: argparse.Namespace) -> RunConfig:
@@ -516,15 +686,22 @@ def main(argv: Sequence[str] | None = None, *,
         print("\nNot started: real model calls cost money. Re-run with --confirm once the "
               "budget is approved.")
         return REFUSED
-    results = run_benchmark(config)
     path = Path(args.out) if args.out else default_out(config)
+    journal = Journal(journal_path(path), secrets_in_env())
+    if journal.path.exists() and not args.resume:
+        raise SystemExit(f"{_shown(journal.path)} holds the records of an earlier run: add "
+                         "--resume to finish it, or choose another --out")
+    if args.resume and not journal.path.exists():
+        raise SystemExit(f"--resume: there is no {_shown(journal.path)} to finish")
+    print(f"journal: {_shown(journal.path)} (if the run stops, the same command with --resume "
+          "finishes it)")
+    results = run_benchmark(config, journal)
     write_results(results, path, secrets_in_env())
     from .report import degraded_warning, render
 
     if not args.quiet:
         print(render(results))
-    shown = path.relative_to(REPO_ROOT) if path.is_relative_to(REPO_ROOT) else path.name
-    print(f"\nresults written to {shown}")
+    print(f"\nresults written to {_shown(path)}")
     if results["meta"]["degraded"]:
         # last, and on stderr: still seen when the report is piped away or --quiet is on
         print(degraded_warning(results["meta"]), file=sys.stderr)

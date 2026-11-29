@@ -65,12 +65,28 @@ file (`meta.settings`) show the values in force.
 | Status | Meaning |
 |---|---|
 | zero | Clean: the run finished and no model call failed. |
-| one | A setting is missing or malformed: a real run without a model id (`--model` or `TWOTRACK_LLM_MODEL`), or a timeout variable that is not a valid number of seconds. No model was called. |
+| one | A setting is missing or malformed: a real run without a model id (`--model` or `TWOTRACK_LLM_MODEL`), or a timeout variable that is not a valid number of seconds. Or a journal problem (see Stopping and resuming): `--resume` with no journal or with one from another run, or a journal already there without `--resume`. No model was called. |
 | two | Bad arguments (an unknown flag, both temperature flags, a timeout flag that is not a valid number of seconds), or a real run without `--confirm`. No model was called. |
 | three | Degraded: at least one model call failed (an HTTP error, a timeout, an unparseable reply). The result file is still written and says so (`meta.degraded`, `meta.failed_calls`, `meta.failed_call_kinds`), the report opens with a DEGRADED banner, and a warning goes to stderr last. Its numbers must not be quoted. |
 
 Any other error (filters that match no question, an unreadable `--prices` file) ends with a
 Python traceback, also with exit status one.
+
+### Stopping and resuming
+
+A run writes each question run (one system, one question, one repeat) to a journal next to the
+result file as soon as it finishes (`run.json` gets `run.records.jsonl`), so a run that stops
+keeps the calls it already paid for. To finish it, run the same command again with `--resume`
+(same `--out`): the question runs in the journal are skipped, a last line that the stop cut
+short is dropped and its question runs again, and the result file is built from the journal the
+same way an uninterrupted run builds it. The journal's first line records the run's identity:
+provider, model id, endpoint host, systems, repeats, question-set digest and the selected items,
+every value in `meta.settings`, the fake's settings, the commit, and the Python and harness
+versions. `--resume` refuses to start when any of them differs, and names each one. It also
+refuses when the working tree has uncommitted changes, because then the commit does not identify
+the code. Without `--resume`, an existing journal stops the run, so two runs are never mixed.
+The limit: nothing in that identity can change between sessions, so another model, another
+question set or a new commit needs a new `--out`.
 
 ### Running against Claude
 
@@ -268,7 +284,9 @@ provider, model, endpoint host, seed / scale / date, data digests, question-set 
 composition, settings, git commit), `summary` (the counts behind every rate, per view) and
 `records` (per view, question and repeat: answer, every shown number with its role, outcome,
 latency, per-call usage, tool calls or routing decision). The writer scrubs the API key value
-from the text before writing, as a second line of defense; no field ever holds it.
+from the text before writing, as a second line of defense; no field ever holds it. Next to each
+result file is its journal (`<name>.records.jsonl`, scrubbed the same way): the run's identity,
+then one line per question run with its records.
 
 ## Budget
 

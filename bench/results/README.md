@@ -1,6 +1,7 @@
 # Benchmark results
 
-`python -m bench.run` writes one JSON file here per run (`<UTC stamp>-<provider>-<model>.json`).
+`python -m bench.run` writes one JSON file here per run (`<UTC stamp>-<provider>-<model>.json`),
+next to the journal it was built from (`.records.jsonl`, see `bench/README.md`).
 Everything in this directory except this README and its `.gitignore` is git-ignored: results are local until someone
 decides to publish one.
 
