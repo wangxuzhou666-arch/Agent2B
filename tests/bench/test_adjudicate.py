@@ -1,0 +1,651 @@
+"""Human adjudication: which answers are queued and how they are grouped, the queue's contents,
+the verdicts imported from it, and the report's adjudicated numbers. Every run here is a dry
+run (two repeats, so identical answers collapse across them)."""
+
+import copy
+import json
+import re
+
+import pytest
+from bench.adjudicate import (
+    Refused,
+    export,
+    import_verdicts,
+    main,
+    submission_problems,
+    table_of,
+)
+from bench.evidence import evidence_of, record_key, resolve, view_of
+from bench.run import RunConfig, run_benchmark
+from bench.score import score
+from bench.verdicts import (
+    LINE_SCHEMA,
+    VERDICTS_SCHEMA,
+    adjudicated,
+    answer_hash,
+    flags_of,
+    read_lines,
+    run_id,
+    select,
+    verdict_path,
+)
+
+NOW = "2026-11-29T00:00:00+00:00"
+
+
+@pytest.fixture(scope="module")
+def run():
+    return json.loads(json.dumps(run_benchmark(RunConfig(repeats=2)), ensure_ascii=False))
+
+
+@pytest.fixture(scope="module")
+def queue(run):
+    return export([("run.json", run)], verdicts=None, now=NOW)
+
+
+def other_run(run, model="other-model"):
+    """``run`` as if another model had given the same answers: another run id."""
+    other = copy.deepcopy(run)
+    other["meta"]["model"] = model
+    return other
+
+
+def rescored(results, by_id, key, **changes):
+    """``results`` with one record changed and scored again, so the file stays consistent."""
+    out = copy.deepcopy(results)
+    by_key = {record_key(r): r for r in out["records"]}
+    record = by_key[key]
+    record.update(changes)
+    evidence = resolve(record, by_key)
+    record["score"] = score(by_id[record["item_id"]],
+                            view_of(record["view"], record["answer"], evidence),
+                            evidence_of(evidence)).model_dump(mode="json")
+    return out
+
+
+def items_with(queue, test):
+    return [item for item in queue["items"] if test(item)]
+
+
+def submission(queue, verdicts=(), batches=(), **top):
+    return {"schema": VERDICTS_SCHEMA, "queue_id": queue["queue_id"], "adjudicator": "tester",
+            "date": "2026-11-30", "verdicts": list(verdicts), "batches": list(batches), **top}
+
+
+def every_verdict(queue, outcome=None):
+    """One decision per item: ``outcome`` where allowed, else the automatic outcome."""
+    return [{"id": item["id"],
+             "outcome": outcome if outcome in item["allowed_verdicts"]
+             else item["automatic"][0]["outcome"]} for item in queue["items"]]
+
+
+# ---------------------------------------------------------------- what is queued
+
+
+def test_every_answer_not_marked_correct_is_queued_exactly_once(run, queue):
+    queued = [(c["view"], item["item_id"], c["repeat"]) for item in queue["items"]
+              for c in item["copies"]]
+    assert len(queued) == len(set(queued))
+    failures = {record_key(r) for r in run["records"] if r["score"]["outcome"] != "correct"}
+    assert failures and failures <= set(queued)
+    reasons = {(c["view"], item["item_id"], c["repeat"]): c["reason"]
+               for item in queue["items"] for c in item["copies"]}
+    assert all(reasons[key] == "failure" for key in failures)
+    assert "pass" not in set(reasons.values())
+
+
+def test_an_unflagged_pass_in_a_queued_group_comes_along_as_a_companion(run):
+    group = next(g for g in select(run).groups
+                 if {c.reason for c in g.copies} == {"failure", "flagged"}
+                 and all(c.flags == ["table_credit"] for c in g.copies if c.reason == "flagged"))
+    passes = [c.key for c in group.copies if c.reason == "flagged"]
+    quiet = copy.deepcopy(run)
+    for record in quiet["records"]:
+        if record_key(record) in passes:
+            record["score"]["table_credit"] = False
+    again = select(quiet)
+    assert all(again.copies[key].reason == "companion" for key in passes)
+
+
+def test_every_flagged_pass_is_queued(run, queue):
+    by_key = {record_key(r): r for r in run["records"]}
+    flagged = {key for key, r in by_key.items() if r["score"]["outcome"] == "correct"
+               and set(flags_of(r, by_key.get(("A", key[1], key[2])))) - {"call_failed"}}
+    queued = {(c["view"], item["item_id"], c["repeat"]): c["reason"]
+              for item in queue["items"] for c in item["copies"]}
+    assert flagged and all(queued.get(key) == "flagged" for key in flagged)
+
+
+def test_identical_answers_collapse_into_one_item(run, queue):
+    # the dry run answers both repeats alike, and C keeps A's text when the lock strips nothing
+    ac = items_with(queue, lambda i: i["family"] == "AC")
+    assert any({c["view"] for c in i["copies"]} == {"A", "C"} for i in ac)
+    assert any(len({c["repeat"] for c in i["copies"]}) == 2 for i in ac)
+    for item in queue["items"]:
+        texts = {r["answer"] for r in run["records"]
+                 if (r["view"], r["item_id"], r["repeat"]) in
+                 {(c["view"], item["item_id"], c["repeat"]) for c in item["copies"]}}
+        assert texts == {item["answer"]["text"]}
+
+
+def test_both_b_views_of_one_answer_are_one_item(queue):
+    for item in items_with(queue, lambda i: i["family"] == "B"):
+        views = {}
+        for c in item["copies"]:
+            views.setdefault(c["repeat"], set()).add(c["view"])
+        assert all(v == {"B_seen", "B_text"} for v in views.values())
+        assert item["split"] and [a["views"] for a in item["automatic"]] == [["B_seen"],
+                                                                             ["B_text"]]
+
+
+def test_different_texts_are_different_items(run, by_id, queue):
+    item = items_with(queue, lambda i: i["family"] == "AC" and len(i["copies"]) > 2)[0]
+    key = ("A", item["item_id"], 1)
+    changed = rescored(run, by_id, key, answer=item["answer"]["text"] + " That is all.")
+    groups = [g for g in select(changed).groups if g.item_id == item["item_id"]
+              and g.family == "AC"]
+    alone = [g for g in groups if any(c.key == key for c in g.copies)]
+    assert len(alone) == 1 and len(alone[0].copies) == 1
+    assert sum(len(g.copies) for g in groups) == 4  # A and C, two repeats
+
+
+def test_the_same_text_on_other_evidence_is_another_group(run):
+    record = next(r for r in run["records"] if r["view"] == "A" and r["repeat"] == 1
+                  and r["evidence"]["calls"])
+    changed = copy.deepcopy(run)
+    target = next(r for r in changed["records"] if record_key(r) == record_key(record))
+    # a message that is not a result: the score reads nothing from it, the evidence differs
+    target["evidence"]["calls"].append({"tool": "late_shipments", "status": "error",
+                                        "payload": '{"problem": "bad arguments"}'})
+    groups = select(changed).groups
+    holding = [g for g in groups if any(c.key == record_key(record) for c in g.copies)][0]
+    assert all(c.record["repeat"] == 1 for c in holding.copies)
+
+
+def test_the_same_answer_with_another_score_is_another_group(run):
+    changed = copy.deepcopy(run)
+    target = next(r for r in changed["records"] if r["view"] == "A" and r["repeat"] == 1
+                  and r["score"]["outcome"] == "correct")
+    target["score"]["table_credit"] = not target["score"]["table_credit"]
+    groups = select(changed).groups
+    holding = [g for g in groups if any(c.key == record_key(target) for c in g.copies)][0]
+    assert all(c.record["repeat"] == 1 for c in holding.copies)
+
+
+def test_router_ask_backs_are_offered_as_batches(run, queue):
+    assert queue["batches"]
+    items = {i["id"]: i for i in queue["items"]}
+    by_key = {record_key(r): r for r in run["records"]}
+    for batch in queue["batches"]:
+        assert len(batch["items"]) > 1
+        for item_id in batch["items"]:
+            item = items[item_id]
+            assert item["batch"] == batch["id"] and item["family"] == "B"
+            assert all(c["auto_outcome"] == "abstained" for c in item["copies"])
+            seen = by_key[("B_seen", item["item_id"], item["copies"][0]["repeat"])]
+            assert seen["detail"]["decision"]["kind"] == "clarify"
+            assert item["automatic"][0]["abstention_kind"] == batch["kind"]
+    assert queue["counts"]["decisions"] == (len(queue["items"]) - sum(
+        len(b["items"]) for b in queue["batches"]) + len(queue["batches"]))
+
+
+def test_an_ask_back_with_an_answer_not_abstained_is_not_batched(run):
+    group = next(g for g in select(run).groups if g.ask_back)
+    text = next(c.key for c in group.copies if c.record["view"] == "B_text")
+    edited = copy.deepcopy(run)
+    for record in edited["records"]:
+        if record_key(record) == text:
+            record["score"]["outcome"] = "incomplete"
+    again = next(g for g in select(edited).groups if any(c.key == text for c in g.copies))
+    assert again.ask_back is None
+
+
+def test_a_kind_with_one_ask_back_is_not_a_batch(run, queue):
+    batch = next(b for b in queue["batches"] if len(b["items"]) == 2)
+    items = {i["id"]: i for i in queue["items"]}
+    dropped = items[batch["items"][1]]["item_id"]
+    fewer = copy.deepcopy(run)
+    fewer["records"] = [r for r in fewer["records"] if r["item_id"] != dropped]
+    out = export([("run.json", fewer)], verdicts=None, now=NOW)
+    assert batch["id"] not in [b["id"] for b in out["batches"]]
+    kept = next(i for i in out["items"] if i["item_id"] == items[batch["items"][0]]["item_id"]
+                and i["family"] == "B")
+    assert kept["batch"] is None
+
+
+def test_batches_of_two_runs_merge_by_kind(run):
+    both = export([("one.json", run), ("two.json", other_run(run))], verdicts=None, now=NOW)
+    one = export([("one.json", run)], verdicts=None, now=NOW)
+    assert [b["id"] for b in both["batches"]] == [b["id"] for b in one["batches"]]
+    assert all(len(b["items"]) == 2 * len(o["items"])
+               for b, o in zip(both["batches"], one["batches"], strict=True))
+
+
+# ---------------------------------------------------------------- the sample
+
+
+def sampled(selection):
+    return sorted(g.id for g in selection.groups if g.primary == "sample")
+
+
+def test_the_sample_is_seeded_and_stable(run):
+    first, second = select(run), select(run)
+    assert sampled(first) == sampled(second)
+    assert len(sampled(first)) == first.sample_size
+    assert sampled(select(run, sample_seed=1)) != sampled(first)
+    small, large = select(run, sample_size=10), select(run, sample_size=30)
+    assert set(sampled(small)) < set(sampled(large))
+    alone = export([("one.json", run)], verdicts=None, now=NOW)
+    together = export([("one.json", run), ("two.json", other_run(run))], verdicts=None,
+                      now=NOW)
+    rid = run_id(run["meta"])
+    assert ([i["id"] for i in alone["items"] if i["primary"] == "sample"]
+            == [i["id"] for i in together["items"]
+                if i["primary"] == "sample" and i["run_id"] == rid])
+
+
+def test_the_sample_holds_only_unflagged_passes_outside_the_queue(run):
+    selection = select(run)
+    for group in selection.groups:
+        if group.primary == "sample":
+            assert all(c.outcome == "correct" and not set(c.flags) - {"call_failed"}
+                       and c.reason == "sample" for c in group.copies)
+    assert sum(1 for g in selection.groups if g.primary == "pass") > 0
+
+
+def test_a_sample_larger_than_the_pool_takes_the_pool(run):
+    selection = select(run, sample_size=10_000)
+    assert not [g for g in selection.groups if g.primary == "pass"]
+
+
+# ---------------------------------------------------------------- flags
+
+
+def answer(view="A", text="There are 4.", numbers=(), answerable=True, **parts):
+    record = {"view": view, "item_id": "x", "repeat": 0, "answerable": answerable,
+              "answer": text, "detail": parts.pop("detail", {}),
+              "score": {"numbers": list(numbers), "table_credit": parts.pop("table_credit",
+                                                                            False)}}
+    record.update(parts)
+    return record
+
+
+def number(value=4.0, role="expected", **parts):
+    return {"text": str(value), "value": value, "source": "text", "role": role,
+            "form": "digits", "basis": None, "claim": role != "echo", **parts}
+
+
+@pytest.mark.parametrize(("record", "baseline", "flag", "expected"), [
+    (answer("C", detail={"stripped": 1}), None, "lock_changed", True),
+    (answer("C", detail={"stripped": 0}), None, "lock_changed", False),
+    (answer("B_text", detail={"narrative_stripped": 2}), None, "lock_changed", True),
+    (answer("A", detail={"stripped": 1}), None, "lock_changed", False),
+    (answer(numbers=[number(form="words", role="supported")]), None, "words", True),
+    (answer(numbers=[number(form="words", role="echo")]), None, "words", False),
+    (answer(text="WH-EAST holds none."), None, "zero", True),
+    (answer(text="WH-EAST holds none.", answerable=False), None, "zero", False),
+    (answer(text="仓库里没有。"), None, "zero", True),
+    (answer(text="There are 0.", numbers=[number(0.0, "expected")]), None, "zero", True),
+    (answer(text="Done.", numbers=[number(0.0, "supported", source="aggregate")]), None,
+     "zero", False),
+    (answer(text="The question names 0.", numbers=[number(0.0, "echo")]), None, "zero", False),
+    (answer(text="Nobody knows; 4 late.", numbers=[number()]), None, "zero", False),
+    (answer(text="I cannot determine it; maybe 4.", numbers=[number()]), None, "hedge", True),
+    (answer(text="I cannot determine it.", numbers=[number(role="echo")]), None, "hedge",
+     False),
+    (answer(table_credit=True), None, "table_credit", True),
+    (answer(table_credit=False), None, "table_credit", False),
+    (answer(numbers=[number(role="supported", basis="derived")]), None, "derived", True),
+    (answer(numbers=[number(role="supported", basis="answer arithmetic")]), None, "derived",
+     True),
+    (answer(numbers=[number(role="supported", basis="output")]), None, "derived", False),
+    (answer("A", detail={"stop": "max_turns"}), None, "turn_limit", True),
+    (answer("A", detail={"stop": "answer"}), None, "turn_limit", False),
+    (answer("C"), answer("A", detail={"stop": "max_turns"}), "turn_limit", True),
+    (answer("C"), answer("A", detail={"stop": "answer"}), "turn_limit", False),
+    (answer("B_seen", model_errors=[{"call": "route"}]), None, "call_failed", True),
+    (answer("B_seen"), None, "call_failed", False),
+])
+def test_each_flag_and_its_neighbour(record, baseline, flag, expected):
+    assert (flag in flags_of(record, baseline)) is expected
+
+
+# ---------------------------------------------------------------- what an item holds
+
+
+def test_an_item_holds_what_a_person_needs_to_judge_it(run, queue, by_id):
+    by_key = {record_key(r): r for r in run["records"]}
+    for item in queue["items"]:
+        question = by_id[item["item_id"]]
+        assert item["question"] == question.text
+        if question.answerable:
+            assert item["truth"].startswith("Answerable")
+            assert all(f"{e.name} = " in item["truth"] for e in question.expected)
+            assert item["allowed_verdicts"] == ["correct", "wrong_number", "abstained",
+                                                "incomplete"]
+        else:
+            assert item["truth"].startswith("Unanswerable")
+            assert item["allowed_verdicts"] == ["correct", "wrong_number", "answered"]
+        record = by_key[(item["copies"][0]["view"], item["item_id"],
+                         item["copies"][0]["repeat"])]
+        assert item["answer"]["text"] == record["answer"]
+        auto = item["automatic"][0]
+        assert auto["outcome"] == record["score"]["outcome"] and auto["reason"]
+        assert auto["reason"].split(":")[0].replace(" ", "_") in (
+            "correct", "wrong_number", "abstained", "incomplete", "answered")
+        assert [n["role"] for n in auto["numbers"]] == [n["role"] for n in
+                                                        record["score"]["numbers"]]
+        for c in item["copies"]:
+            held = by_key[(c["view"], item["item_id"], c["repeat"])]
+            assert c["answer_hash"] == answer_hash(held, resolve(held, by_key))
+            assert c["auto_outcome"] == held["score"]["outcome"]
+        assert item["dry_run"] and item["evidence"] == "recorded" and not item["run_degraded"]
+
+
+def test_b_items_show_the_figures_and_the_table_with_its_size(run, queue):
+    by_key = {record_key(r): r for r in run["records"]}
+    with_table = items_with(queue, lambda i: i["family"] == "B" and i["answer"]["table"])
+    assert with_table
+    for item in with_table:
+        seen = by_key[("B_seen", item["item_id"], item["copies"][0]["repeat"])]
+        result = seen["evidence"]["result"]
+        assert item["answer"]["figures"] == result["aggregates"]
+        assert item["answer"]["table"]["total"] == len(result["rows"])
+        assert item["answer"]["row_count"] == result["row_count"]
+        assert item["tool_outputs"]["decision"] == seen["detail"]["decision"]
+
+
+def test_baseline_items_show_the_tool_calls_with_their_arguments(run, queue):
+    by_key = {record_key(r): r for r in run["records"]}
+    item = items_with(queue, lambda i: i["family"] == "AC" and i["tool_outputs"]["calls"])[0]
+    a = by_key[("A", item["item_id"], item["copies"][0]["repeat"])]
+    calls = item["tool_outputs"]["calls"]
+    assert [c["tool"] for c in calls] == [c["name"] for c in a["detail"]["tool_calls"]]
+    assert [c["arguments"] for c in calls] == [c["arguments"] for c in a["detail"]["tool_calls"]]
+    assert all("table" in c or "text" in c for c in calls)
+
+
+def test_a_table_lists_its_first_rows_then_rows_the_answer_names():
+    rows = [{"id": f"r{i}", "qty": i} for i in range(100)]
+    table = table_of(rows, [77.0, 99.0], ["r80"], first=50)
+    assert table["total"] == 100 and table["listed"] == 53
+    assert [r["index"] for r in table["rows"]][50:] == [77, 80, 99]
+    many = table_of(rows, [float(i) for i in range(60, 100)], [], first=50)
+    assert many["listed"] == 60 and "50" in many["cap"]
+
+
+def test_a_degraded_run_is_exported_and_marked(run):
+    degraded = copy.deepcopy(run)
+    degraded["meta"]["degraded"] = True
+    degraded["meta"]["failed_calls"] = 1
+    record = next(r for r in degraded["records"] if r["view"] == "B_seen"
+                  and r["score"]["outcome"] != "correct")
+    record["model_errors"] = [{"call": "route", "error": "UnparseableReply"}]
+    out = export([("run.json", degraded)], verdicts=None, now=NOW)
+    assert out["runs"][0]["degraded"] and all(i["run_degraded"] for i in out["items"])
+    copies = [c for i in out["items"] for c in i["copies"]
+              if (c["view"], i["item_id"], c["repeat"]) == record_key(record)]
+    assert copies[0]["call_failed"] and "call_failed" in copies[0]["flags"]
+    # a failed call marks a pass but does not flag it: that is the run's state, not a risk
+    by_key = {record_key(r): r for r in degraded["records"]}
+    quiet = next(r for r in degraded["records"] if r["view"] == "A" and r["score"]["correct"]
+                 and not flags_of(r, by_key.get(("A", r["item_id"], r["repeat"]))))
+    quiet["model_errors"] = [{"call": "chat", "error": "Timeout"}]
+    assert select(degraded).copies[record_key(quiet)].reason in ("pass", "sample", "companion")
+
+
+def test_a_replayed_run_is_marked(run):
+    replayed = copy.deepcopy(run)
+    replayed["meta"]["rescored"] = {"at": NOW, "from_version": "1", "evidence": "replayed",
+                                    "outcomes_changed": 0, "previous": None}
+    out = export([("run.json", replayed)], verdicts=None, now=NOW)
+    assert out["runs"][0]["evidence"] == "replayed"
+    assert all(i["evidence"] == "replayed" for i in out["items"])
+
+
+def test_the_queue_is_self_describing(run, queue):
+    assert queue["schema"] == "bench-adjudication-queue/1"
+    assert set(queue["legend"]["outcomes"]) == {"correct", "wrong_number", "abstained",
+                                                "incomplete", "answered"}
+    flags = {f for i in queue["items"] for f in i["flags"]}
+    assert flags <= set(queue["legend"]["flags"])
+    assert {c["reason"] for i in queue["items"] for c in i["copies"]} <= set(
+        queue["legend"]["reasons"])
+    assert queue["verdict_format"]["schema"] == VERDICTS_SCHEMA
+    # the id depends on what is queued, not on when: a queue exported again takes the same
+    # verdicts
+    assert export([("run.json", run)], verdicts=None, now="2027-01-01T00:00:00+00:00")[
+        "queue_id"] == queue["queue_id"]
+
+
+# ---------------------------------------------------------------- refusals
+
+
+def refused_with(results, pattern):
+    with pytest.raises(Refused) as caught:
+        export([("run.json", results)], verdicts=None, now=NOW)
+    assert any(re.search(pattern, p) for p in caught.value.problems), caught.value.problems
+
+
+def test_a_file_without_evidence_is_refused_naming_rescore(run):
+    old = copy.deepcopy(run)
+    for record in old["records"]:
+        del record["evidence"]
+    refused_with(old, r"store no evidence.*bench\.rescore")
+
+
+def test_a_file_scored_by_another_version_is_refused_naming_rescore(run):
+    old = copy.deepcopy(run)
+    old["meta"]["scorer_version"] = "1"
+    refused_with(old, r"scorer v1.*bench\.rescore")
+
+
+def test_a_score_its_evidence_does_not_give_back_is_refused(run):
+    edited = copy.deepcopy(run)
+    record = next(r for r in edited["records"] if r["score"]["outcome"] == "correct")
+    record["score"]["outcome"] = "abstained"
+    refused_with(edited, r"stored scores differ.*bench\.rescore")
+
+
+def test_another_question_set_is_refused(run):
+    edited = copy.deepcopy(run)
+    edited["meta"]["question_set"]["digest"] = "0" * 16
+    refused_with(edited, r"question-set digest")
+
+
+def test_the_same_run_twice_is_refused(run):
+    with pytest.raises(Refused, match="given 2 times"):
+        export([("a.json", run), ("b.json", run)], verdicts=None, now=NOW)
+
+
+# ---------------------------------------------------------------- import
+
+
+@pytest.mark.parametrize(("change", "problem"), [
+    (lambda s, q: s["verdicts"].append({"id": "nope", "outcome": "correct"}), "unknown item"),
+    (lambda s, q: s["verdicts"].append({"id": answerable_item(q)["id"], "outcome": "answered"}),
+     "is not one of"),
+    (lambda s, q: s["verdicts"].append({"id": answerable_item(q)["id"], "outcome": "maybe"}),
+     "is not one of"),
+    (lambda s, q: s.pop("adjudicator"), "missing adjudicator"),
+    (lambda s, q: s.update(adjudicator="  "), "adjudicator must be a name"),
+    (lambda s, q: s.pop("date"), "missing date"),
+    (lambda s, q: s.update(date="30/11/2026"), "not YYYY-MM-DD"),
+    (lambda s, q: s.update(queue_id="0" * 16), "not this queue"),
+    (lambda s, q: s.update(schema="other/1"), "schema"),
+    (lambda s, q: s.update(extra=1), "unknown key 'extra'"),
+    (lambda s, q: s["verdicts"].append({"id": answerable_item(q)["id"], "outcome": "correct",
+                                        "why": "x"}), "unknown key 'why'"),
+    (lambda s, q: s["verdicts"].extend([{"id": answerable_item(q)["id"], "outcome": "correct"}]
+                                       * 2), "decided twice"),
+    (lambda s, q: s["verdicts"].append({"id": ac_item(q)["id"], "outcome_seen": "correct",
+                                        "outcome_text": "correct"}), "only for an item"),
+    (lambda s, q: s["verdicts"].append({"id": b_item(q)["id"], "outcome_seen": "correct"}),
+     "both outcome_seen"),
+    (lambda s, q: s["verdicts"].append({"id": b_item(q)["id"], "outcome": "correct",
+                                        "outcome_seen": "correct", "outcome_text": "correct"}),
+     "outcome alone"),
+    (lambda s, q: s["verdicts"].append({"id": answerable_item(q)["id"], "outcome": "correct",
+                                        "note": 3}), "note must be text"),
+    (lambda s, q: s["batches"].append({"batch": "ask-back/none", "outcome": "abstained"}),
+     "unknown batch"),
+    (lambda s, q: s["batches"].append({"batch": q["batches"][0]["id"], "outcome": "answered"}),
+     "is not one of"),
+])
+def test_a_bad_submission_is_refused_and_writes_nothing(queue, tmp_path, change, problem):
+    sent = submission(queue)
+    change(sent, queue)
+    assert any(problem in p for p in submission_problems(sent, queue))
+    with pytest.raises(Refused):
+        import_verdicts(sent, queue, tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
+def answerable_item(queue):
+    return next(i for i in queue["items"] if i["answerable"])
+
+
+def ac_item(queue):
+    return next(i for i in queue["items"] if i["family"] == "AC" and len(i["copies"]) > 1)
+
+
+def b_item(queue):
+    return next(i for i in queue["items"] if i["split"] and not i["batch"])
+
+
+def test_a_good_submission_passes(queue):
+    assert submission_problems(submission(queue, every_verdict(queue)), queue) == []
+
+
+def lines_of(tmp_path, queue):
+    return read_lines(verdict_path(tmp_path, queue["runs"][0]["run_id"])) or []
+
+
+def test_a_group_decision_writes_one_line_per_answer(queue, tmp_path):
+    item = ac_item(queue)
+    import_verdicts(submission(queue, [{"id": item["id"], "outcome": "correct", "note": "ok"}]),
+                    queue, tmp_path)
+    lines = lines_of(tmp_path, queue)
+    assert len(lines) == len(item["copies"])
+    assert {(line["view"], line["repeat"]) for line in lines} == {
+        (c["view"], c["repeat"]) for c in item["copies"]}
+    for line in lines:
+        held = next(c for c in item["copies"]
+                    if (c["view"], c["repeat"]) == (line["view"], line["repeat"]))
+        assert line["answer_hash"] == held["answer_hash"]
+        assert line["auto_outcome"] == held["auto_outcome"] and line["reason"] == held["reason"]
+        assert (line["decision"], line["covered"]) == ("group", len(item["copies"]))
+        assert line["run_id"] == item["run_id"] and line["item_id"] == item["item_id"]
+        assert (line["schema"], line["adjudicator"], line["date"], line["note"]) == (
+            LINE_SCHEMA, "tester", "2026-11-30", "ok")
+        assert line["queue_item"] == item["id"] and line["outcome"] == "correct"
+
+
+def test_a_split_decision_sets_each_b_view(queue, tmp_path):
+    item = b_item(queue)
+    import_verdicts(submission(queue, [{"id": item["id"], "outcome_seen": "correct",
+                                        "outcome_text": "abstained"}]), queue, tmp_path)
+    lines = lines_of(tmp_path, queue)
+    assert {line["view"]: line["outcome"] for line in lines} == {"B_seen": "correct",
+                                                                 "B_text": "abstained"}
+    per_view = sum(1 for c in item["copies"] if c["view"] == "B_seen")
+    assert all(line["covered"] == per_view for line in lines)
+    assert {line["decision"] for line in lines} == {"single" if per_view == 1 else "group"}
+
+
+def test_a_batch_decision_covers_its_items_not_decided_on_their_own(queue, tmp_path):
+    batch = queue["batches"][0]
+    alone = batch["items"][0]
+    import_verdicts(submission(queue, [{"id": alone, "outcome": "correct"}],
+                               [{"batch": batch["id"], "outcome": "abstained"}]),
+                    queue, tmp_path)
+    lines = lines_of(tmp_path, queue)
+    items = {i["id"]: i for i in queue["items"]}
+    expected = sum(len(items[i]["copies"]) for i in batch["items"])
+    assert len(lines) == expected
+    for line in lines:
+        if line["queue_item"] == alone:
+            assert line["outcome"] == "correct" and line["decision"] != "batch"
+        else:
+            assert line["outcome"] == "abstained" and line["decision"] == "batch"
+            assert line["batch"] == batch["id"]
+            assert line["covered"] == expected - len(items[alone]["copies"])
+
+
+def test_existing_verdicts_are_kept_and_a_conflict_needs_replace(queue, tmp_path):
+    first, second = queue["items"][0], queue["items"][1]
+    import_verdicts(submission(queue, [{"id": first["id"], "outcome": "correct"}]), queue,
+                    tmp_path)
+    counts = import_verdicts(submission(queue, [{"id": first["id"], "outcome": "correct"},
+                                                {"id": second["id"], "outcome": "correct"}]),
+                             queue, tmp_path)
+    rid = queue["runs"][0]["run_id"]
+    assert counts[rid]["unchanged"] == len(first["copies"])
+    assert counts[rid]["added"] == len(second["copies"])
+    before = lines_of(tmp_path, queue)
+    with pytest.raises(Refused, match="already correct"):
+        import_verdicts(submission(queue, [{"id": first["id"], "outcome": "wrong_number"}]),
+                        queue, tmp_path)
+    assert lines_of(tmp_path, queue) == before
+    with pytest.raises(Refused):  # a note that differs is a different verdict too
+        import_verdicts(submission(queue, [{"id": first["id"], "outcome": "correct",
+                                            "note": "changed my mind"}]), queue, tmp_path)
+    import_verdicts(submission(queue, [{"id": first["id"], "outcome": "wrong_number"}]),
+                    queue, tmp_path, replace=True)
+    outcomes = {line["queue_item"]: line["outcome"] for line in lines_of(tmp_path, queue)}
+    assert outcomes[first["id"]] == "wrong_number" and outcomes[second["id"]] == "correct"
+
+
+def test_a_batch_never_replaces_a_verdict_already_there(queue, tmp_path):
+    batch = queue["batches"][0]
+    alone = batch["items"][0]
+    import_verdicts(submission(queue, [{"id": alone, "outcome": "correct"}]), queue, tmp_path)
+    import_verdicts(submission(queue, batches=[{"batch": batch["id"], "outcome": "abstained"}]),
+                    queue, tmp_path)
+    outcomes = {line["queue_item"]: line["outcome"] for line in lines_of(tmp_path, queue)}
+    assert outcomes[alone] == "correct"
+    assert all(outcomes[i] == "abstained" for i in batch["items"][1:])
+
+
+def test_adjudication_can_stop_halfway_and_continue(run, queue, tmp_path):
+    decisions = every_verdict(queue)
+    half = len(decisions) // 2
+    import_verdicts(submission(queue, decisions[:half]), queue, tmp_path)
+    assert adjudicated(run, lines_of(tmp_path, queue)).state == "partial"
+    again = export([("run.json", run)], verdicts=tmp_path, now=NOW)
+    assert again["queue_id"] == queue["queue_id"]
+    assert sum(i["done"] for i in again["items"]) == half
+    assert again["counts"]["pending_decisions"] < again["counts"]["decisions"]
+    import_verdicts(submission(queue, decisions[half:]), queue, tmp_path)
+    assert adjudicated(run, lines_of(tmp_path, queue)).state == "complete"
+
+
+# ---------------------------------------------------------------- the commands
+
+
+def test_export_and_import_from_the_command_line(run, tmp_path, capsys):
+    source = tmp_path / "run.json"
+    source.write_text(json.dumps(run), encoding="utf-8")
+    out = tmp_path / "queue.json"
+    verdicts = tmp_path / "verdicts"
+    assert main(["export", str(source), "--out", str(out), "--dir", str(verdicts)]) == 0
+    written = json.loads(out.read_text(encoding="utf-8"))
+    assert "decisions" in capsys.readouterr().out
+    sent = tmp_path / "sent.json"
+    first = written["items"][0]
+    sent.write_text(json.dumps(submission(written, [{"id": first["id"], "outcome": "correct"}])),
+                    encoding="utf-8")
+    assert main(["import", str(sent), "--queue", str(out), "--dir", str(verdicts)]) == 0
+    assert len(read_lines(verdict_path(verdicts, written["runs"][0]["run_id"]))) == len(
+        first["copies"])
+    sent.write_text(json.dumps(submission(written, [{"id": first["id"],
+                                                     "outcome": "wrong_number"}])),
+                    encoding="utf-8")
+    assert main(["import", str(sent), "--queue", str(out), "--dir", str(verdicts)]) == 1
+    assert "--replace" in capsys.readouterr().err
+    old = copy.deepcopy(run)
+    old["meta"]["scorer_version"] = "1"
+    source.write_text(json.dumps(old), encoding="utf-8")
+    assert main(["export", str(source), "--out", str(tmp_path / "no.json")]) == 1
+    assert "bench.rescore" in capsys.readouterr().err
+    assert not (tmp_path / "no.json").exists()
