@@ -97,13 +97,29 @@ def _confidence(value: Any) -> float | None:
     return None
 
 
+def _reply_json(text: str) -> Any:
+    """The reply as JSON: all of it, or, after prose, the one object the reply ends with.
+    That object runs from the reply's first "{" to the end. A brace in the prose could open a
+    broken object whose inner object ends the reply, so the start is never chosen among
+    braces: a reply with a brace in its prose is refused, as is one with a second object."""
+    try:
+        return json.loads(text)
+    except ValueError:
+        pass
+    start = text.find("{")
+    if start > 0:
+        try:
+            return json.loads(text[start:])
+        except ValueError:
+            pass
+    raise UnparseableReply("the routing reply is not JSON")
+
+
 def read_route_reply(raw: str | None) -> LLMRoute | None:
     """Schema-gate a routing reply: the route, or None when the model abstains (a null or
-    "none" target). A reply that is not that shape raises ``UnparseableReply``."""
-    try:
-        data = json.loads(_strip_fences(raw or ""))
-    except ValueError:
-        raise UnparseableReply("the routing reply is not JSON") from None
+    "none" target). The reply is a JSON object, alone or after prose (``_reply_json``). A
+    reply that is not that shape raises ``UnparseableReply``."""
+    data = _reply_json(_strip_fences(raw or ""))
     if not isinstance(data, dict):
         raise UnparseableReply("the routing reply is not a JSON object")
     target = data.get("target")

@@ -109,6 +109,94 @@ def test_route_reply_is_schema_gated():
             read_route_reply(bad)
 
 
+# Two replies claude-sonnet-5-5 gave to Chinese questions on an endpoint without JSON mode
+# (2026-11-29), verbatim: a sentence or two of prose, a blank line, the routing object.
+PROSE_THEN_ROUTE = [
+    ('The request asks (in Chinese) what the available stock of SKU-10002 is in the East '
+     'warehouse. That is a current-stock query, so inventory_lookup fits, with warehouse '
+     'WH-EAST.\n\n{"target": "inventory_lookup", "params": {"sku_id": "SKU-10002", '
+     '"warehouse": "WH-EAST"}, "confidence": 0.96}',
+     ("inventory_lookup", {"sku_id": "SKU-10002", "warehouse": "WH-EAST"}, 0.96)),
+    ('The request is "东仓的可用库存总量是多少?" which means "What is the total available '
+     'stock in the East warehouse?" That is a current-stock query for a warehouse, so '
+     'inventory_lookup fits. 东仓 maps to WH-EAST.\n\n{"target": "inventory_lookup", '
+     '"params": {"warehouse": "WH-EAST"}, "confidence": 0.93}',
+     ("inventory_lookup", {"warehouse": "WH-EAST"}, 0.93)),
+]
+PROSE = "That is a current-stock query, so inventory_lookup fits.\n\n"
+ROUTE = '{"target": "inventory_lookup", "params": {"warehouse": "WH-EAST"}, "confidence": 0.93}'
+
+
+@pytest.mark.parametrize(("raw", "expected"), PROSE_THEN_ROUTE)
+def test_route_reply_is_the_json_object_after_the_prose(raw, expected):
+    route = read_route_reply(raw)
+    assert (route.target, route.params, route.confidence) == expected
+
+
+@pytest.mark.parametrize("raw", [
+    PROSE + ROUTE + "\n  \n",  # trailing whitespace
+    PROSE + "```json\n" + ROUTE + "\n```",  # a fenced object after the prose
+    PROSE + "```\n" + ROUTE + "\n```\n",
+    PROSE + ROUTE + "\n```",  # a closing fence alone
+])
+def test_route_reply_after_prose_may_be_fenced_or_end_in_whitespace(raw):
+    assert read_route_reply(raw) == read_route_reply(ROUTE)
+
+
+@pytest.mark.parametrize("target", ["null", '"none"', '""'])
+def test_an_abstention_after_prose_is_still_an_abstention(target):
+    raw = ("Small talk: no capability fits.\n\n"
+           f'{{"target": {target}, "params": {{}}, "confidence": 0.0}}')
+    assert read_route_reply(raw) is None
+
+
+@pytest.mark.parametrize("value", [
+    '{"target": "inventory_lookup", "confidence": "high"}',
+    '{"target": "inventory_lookup", "params": "WH-EAST", "confidence": 0.9}',  # params dropped
+    '{"confidence": 0.9}',  # no target: an abstention
+])
+def test_prose_before_the_object_leaves_the_schema_gate_as_it_is(value):
+    assert read_route_reply(PROSE + value) == read_route_reply(value)
+
+
+@pytest.mark.parametrize("value", [
+    '{"target": "inventory_lookup", "params": {}}',  # no confidence
+    '{"target": "inventory_lookup", "confidence": "sure"}',
+    '{"target": 5, "confidence": 0.9}',
+])
+def test_an_object_after_prose_that_fails_the_schema_gate_is_refused(value):
+    with pytest.raises(UnparseableReply, match="no usable target or confidence"):
+        read_route_reply(PROSE + value)
+
+
+@pytest.mark.parametrize("raw", [
+    # prose with no JSON object
+    "That is a current-stock query, so inventory_lookup fits.",
+    # the object followed by more prose
+    PROSE + ROUTE + "\n\nLet me know if you need anything else.",
+    PROSE + "```json\n" + ROUTE + "\n```\nThat is my pick.",
+    # a truncated object, including one whose inner object happens to end the reply
+    PROSE + ROUTE[:-1],
+    PROSE + '{"target": "inventory_lookup", "params": {"warehouse": "WH-EAST"}',
+    # a final value that is JSON but not an object
+    PROSE + '["inventory_lookup"]',
+    PROSE + "[" + ROUTE + "]",
+    PROSE + '"inventory_lookup"',
+    PROSE + "0.93",
+    # a brace in the prose: the object starts at the reply's first "{", never a later one
+    "The request {not json} asks for stock.\n\n" + ROUTE,
+    'The format is "{\\"target\\": \\"<name>\\"}", so:\n\n' + ROUTE,
+    'The template {"target": "<capability name or null>", "params": {}, "confidence": 0.0}'
+    " is filled in below.\n\n" + ROUTE,
+    # two objects in a row: two opinions, neither is picked
+    ROUTE + "\n" + ROUTE,
+    PROSE + '{"target": "stock_level", "confidence": 0.9}\n\n' + ROUTE,
+])
+def test_route_reply_that_does_not_end_in_one_object_after_prose_is_refused(raw):
+    with pytest.raises(UnparseableReply):
+        read_route_reply(raw)
+
+
 class BadRequestError(Exception):
     """Shaped like the SDK's HTTP errors: the status code is an attribute."""
 

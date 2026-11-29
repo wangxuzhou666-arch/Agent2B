@@ -35,9 +35,10 @@ guessed. Cost and latency per question should be bounded and visible.
 `decide_route` (`core/routing/router.py`) builds the candidate set first; both arms only ever see
 it. The LLM arm (`llm_arm.py`) drops a name outside the set and treats it, a confidence below
 `LLM_MIN` (0.3) and a provider failure as no opinion; the audit records such a name as
-`invalid`, never the raw string. A routing reply that cannot be read (not JSON, not an object, no
-usable target or confidence, params that are not JSON values) is a provider failure too
-(`UnparseableReply`): the opinion is traced as `failed` and the request's model errors list it.
+`invalid`, never the raw string. A routing reply that cannot be read (not one JSON object, alone
+or ending the reply after prose; no usable target or confidence; params that are not JSON
+values) is a provider failure too (`UnparseableReply`): the opinion is traced as `failed` and
+the request's model errors list it.
 A null or `none` target is an abstention, not a failure. Reconcile (`reconcile.py`), with R the rule arm's top hit
 (strong at 0.9 and above) and L the model's opinion (strong at 0.8 and above):
 
