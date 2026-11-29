@@ -67,7 +67,7 @@ file (`meta.settings`) show the values in force.
 | zero | Clean: the run finished and no model call failed. |
 | one | A setting is missing or malformed: a real run without a model id (`--model` or `TWOTRACK_LLM_MODEL`), or a timeout variable that is not a valid number of seconds. Or a journal problem (see Stopping and resuming): `--resume` with no journal or with one from another run, or a journal already there without `--resume`. No model was called. |
 | two | Bad arguments (an unknown flag, both temperature flags, a timeout flag that is not a valid number of seconds), or a real run without `--confirm`. No model was called. |
-| three | Degraded: at least one model call failed (an HTTP error, a timeout, an unparseable reply). The result file is still written and says so (`meta.degraded`, `meta.failed_calls`, `meta.failed_call_kinds`), the report opens with a DEGRADED banner, and a warning goes to stderr last. Its numbers must not be quoted. |
+| three | Degraded: at least one model call failed (an HTTP error, a timeout, an unparseable reply), after its retries if it had any (see Retries). The result file is still written and says so (`meta.degraded`, `meta.failed_calls`, `meta.failed_call_kinds`), the report opens with a DEGRADED banner, and a warning goes to stderr last. Its numbers must not be quoted. |
 
 Any other error (filters that match no question, an unreadable `--prices` file) ends with a
 Python traceback, also with exit status one.
@@ -87,6 +87,23 @@ refuses when the working tree has uncommitted changes, because then the commit d
 the code. Without `--resume`, an existing journal stops the run, so two runs are never mixed.
 The limit: nothing in that identity can change between sessions, so another model, another
 question set or a new commit needs a new `--out`.
+
+### Retries
+
+A model call that fails with HTTP 429 or 5xx, a timeout or a lost connection is tried again, up
+to `--max-retries` times (default 3; 0 turns retries off). Before each retry the harness waits
+what the endpoint's `retry-after` (or `retry-after-ms`) asks, else 1, 2, 4 seconds and so on,
+never more than 60 seconds. Other failures (400, 401, 403, 404, an unparseable reply) are not
+retried, since another attempt would fail the same way. The harness retries, not the OpenAI SDK
+(its retries stay off), so each retry is on the record: every call has `attempts` and
+`retry_ms` (its failed attempts and the waits), `meta.retries` counts the retries, the calls
+that needed them, how many of those then succeeded and the question runs they were in, and the
+report prints that line. For the degraded rule this means: a call that succeeds on a retry gave
+its answer what it needed, nothing fell back, and it does not degrade the run; a call that still
+fails after its last retry is a failed call as before and degrades it. Latency leaves retries
+out: a call's `latency_ms` is its last attempt, a question's is its wall time minus its calls'
+`retry_ms`. twotrack's own provider does not retry (a slow endpoint costs one timeout); the
+harness does, so that a passing rate limit does not cost a run.
 
 ### Running against Claude
 
@@ -272,7 +289,7 @@ routed. For A and C the breakdown shows **tool hit**: an accepted tool was calle
 with an ok result.
 
 **Latency** is wall time per question (A: the whole loop including tool execution; B:
-`run_query`). **Tokens** are the endpoint's `usage` per call, summed; when an endpoint omits
+`run_query`), less the time its calls spent on retries (failed attempts and waits). **Tokens** are the endpoint's `usage` per call, summed; when an endpoint omits
 usage they are estimated from characters and marked `≈`. C reuses A's calls, so its tokens are
 A's. **Cost** = tokens x the price entry for the model id; with no entry it is "n/a" (the harness
 never guesses a price).
@@ -339,11 +356,13 @@ Read these before quoting a number.
   normally runs at a small positive temperature) and the narration timeout, which follows
   `--timeout`. Routing asks for `response_format=json_object` (turn off with
   `--no-route-json-mode` for endpoints without it) under the product's routing timeout, unless
-  `TWOTRACK_LLM_ROUTE_TIMEOUT_SECONDS` or `--route-timeout` sets another. A failed model call is
-  recorded, never silent: the answer lists it in `model_errors`, the run counts it once and the
-  report lists failed calls by kind. The answer that needed it fell back (routing to rules and
-  lexical search, narration to the template), so any failed call makes the run degraded (exit status
-  three, see Usage). Open task is off; `--open-task` turns it on, planned by the built-in loop.
+  `TWOTRACK_LLM_ROUTE_TIMEOUT_SECONDS` or `--route-timeout` sets another. The product does not
+  retry a model call; the harness retries a 429, a 5xx, a timeout or a lost connection (see
+  Retries), so B can get a routing opinion that a deployment would have lost to a passing
+  error. A model call that still fails is recorded, never silent: the answer lists it in
+  `model_errors`, the run counts it once and the report lists failed calls by kind. The answer
+  that needed it fell back (routing to rules and lexical search, narration to the template), so
+  any failed call makes the run degraded (exit status three, see Usage). Open task is off; `--open-task` turns it on, planned by the built-in loop.
 - **By design B cannot be correct on the `beyond_params` questions** (the lock forbids figures
   no tool computed). They measure whether it shows a wrong-scope figure instead of saying it
   cannot filter (the scope guard's job, see [ADR 0004](../docs/decisions/0004-scope-guard.md)).

@@ -98,6 +98,7 @@ def test_a_resumed_run_equals_an_uninterrupted_one(k, uninterrupted, tmp_path, m
 @pytest.mark.parametrize(("change", "named"), [
     (["--model", "another-model"], "model"),
     (["--max-turns", "3"], "settings.max_turns"),
+    (["--max-retries", "1"], "settings.max_retries"),
     (["--omit-temperature"], "settings.temperature"),
     (["--fake-seed", "8"], "fake_llm.seed"),
     (["--system", "B"], "systems"),

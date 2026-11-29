@@ -16,6 +16,7 @@ A's own tool outputs (rows included), with the product's fallback text when noth
 
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,13 +47,14 @@ class TwotrackRun:
     error: str | None = None
 
 
-def run_twotrack(engine: Engine, world: World, question: str) -> TwotrackRun:
-    started = time.perf_counter()
+def run_twotrack(engine: Engine, world: World, question: str, *,
+                 clock: Callable[[], float] = time.perf_counter) -> TwotrackRun:
+    started = clock()
     try:
         response = run_query(engine, world.ctx(), question)
     except Exception as exc:  # the graph degrades on its own; this is a last guard
-        return TwotrackRun(None, _ms(started), type(exc).__name__)
-    return TwotrackRun(response, _ms(started), response.error)
+        return TwotrackRun(None, _ms(clock() - started), type(exc).__name__)
+    return TwotrackRun(response, _ms(clock() - started), response.error)
 
 
 def _result_tool(response: QueryResponse) -> str | None:
@@ -191,5 +193,5 @@ def tool_hit(item: Item, run: BaselineRun) -> bool | None:
     return any(c.name in item.accepted_tools and c.status == "ok" for c in run.calls)
 
 
-def _ms(started: float) -> float:
-    return round((time.perf_counter() - started) * 1000, 1)
+def _ms(seconds: float) -> float:
+    return round(seconds * 1000, 1)

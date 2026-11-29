@@ -36,6 +36,11 @@ is finished by the same command with ``--resume``: the journal's identity (``run
 must match this run's, the question runs it holds are skipped, and the result file is built
 from it the way an uninterrupted run's is.
 
+A call that fails with a 429, a 5xx, a timeout or a connection error is retried (``--max-retries``,
+default 3; ``bench/metering.py``). One that then succeeds did not make its answer fall back, so
+it does not degrade the run; every retry is on its call's record and counted in
+``meta.retries``. A call that still fails degrades the run as above.
+
 Exit codes: 0 a clean run; 1 a setting is missing or malformed, or a resume is refused; 2 bad
 arguments, or a real run without ``--confirm`` (nothing was called); 3 a degraded run.
 """
@@ -47,6 +52,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -63,6 +69,7 @@ from twotrack.settings import OMIT_TEMPERATURE, SettingsError, _number
 from . import HARNESS_VERSION
 from .baseline import run_baseline
 from .config import (
+    DEFAULT_MAX_RETRIES,
     DEFAULT_MAX_TURNS,
     DEFAULT_ROUTE_TIMEOUT,
     DEFAULT_TIMEOUT,
@@ -115,6 +122,7 @@ class RunConfig:
     lang: str | None = None
     repeats: int = 1
     max_turns: int = DEFAULT_MAX_TURNS
+    max_retries: int = DEFAULT_MAX_RETRIES  # per model call; see bench/metering.py
     timeout: float = DEFAULT_TIMEOUT  # every call but twotrack's routing opinion
     route_timeout: float = DEFAULT_ROUTE_TIMEOUT  # twotrack's routing opinion
     pin_temperature: float | None = 0.0  # None: each system's own
@@ -128,6 +136,9 @@ class RunConfig:
     prices: dict[str, dict[str, float | None]] = field(default_factory=dict)
     # tests inject offline clients for the openai_compat path: system name -> client
     client_factory: Callable[[str], Any] | None = field(default=None, repr=False)
+    # and a sleep and a clock, so a retry's wait is measured without waiting
+    sleep: Callable[[float], None] = field(default=time.sleep, repr=False)
+    clock: Callable[[], float] = field(default=time.perf_counter, repr=False)
 
 
 # ---------------------------------------------------------------- helpers
@@ -222,8 +233,21 @@ def _record(view: str, item: Item, repeat: int, shown: View, result: Any, *,
 def _real_client(config: RunConfig) -> Any:
     from openai import OpenAI
 
+    # the SDK retries nothing: MeteredClient does, so that every retry is on the record
     return OpenAI(base_url=config.base_url, api_key=config.api_key or "unused",
                   timeout=config.timeout, max_retries=0)
+
+
+def _metered(config: RunConfig, client: Any) -> MeteredClient:
+    # pin_temperature=None: each system sends its own temperature
+    return MeteredClient(client, pin_temperature=None, max_retries=config.max_retries,
+                         sleep=config.sleep, clock=config.clock)
+
+
+def _latency(wall_ms: float, calls: list[dict[str, Any]]) -> float:
+    """A question's wall time without its calls' retries (the failed attempts and the waits
+    between them): the time it took with each call's last attempt alone."""
+    return round(wall_ms - sum(call["retry_ms"] for call in calls), 1)
 
 
 def _client(config: RunConfig, system: str) -> Any:
@@ -261,22 +285,23 @@ def run_baseline_system(config: RunConfig, items: list[Item], repeat: int,
     world = build_world()
     before = data_digest(world)
     raw = _client(config, "A")
-    metered = MeteredClient(raw, pin_temperature=None)  # the baseline sends its own temperature
+    metered = _metered(config, raw)
     try:
         for item in items:
             if hasattr(raw, "bind"):
                 raw.bind(item)  # the scripted fake is told which item it is playing
             run = run_baseline(metered, config.model, item.text, world,
                                max_turns=config.max_turns, timeout=config.timeout,
-                               temperature=baseline_temperature(config))
+                               temperature=baseline_temperature(config), clock=config.clock)
             calls = [c.as_dict() for c in metered.take()]
+            latency = _latency(run.latency_ms, calls)
             evidence = baseline_evidence(run)
             hit = tool_hit(item, run)
             records = []
             if "A" in config.systems:
                 shown = View(text=run.answer)
                 records.append(_record("A", item, repeat, shown, score(item, shown, evidence),
-                                       latency_ms=run.latency_ms, calls=calls, error=run.error,
+                                       latency_ms=latency, calls=calls, error=run.error,
                                        detail=baseline_detail(run), hit=hit,
                                        model_errors=run.failures))
             if "C" in config.systems:
@@ -284,7 +309,7 @@ def run_baseline_system(config: RunConfig, items: list[Item], repeat: int,
                 shown = View(text=ablation.answer)
                 records.append(_record(
                     "C", item, repeat, shown, score(item, shown, evidence),
-                    latency_ms=run.latency_ms, calls=calls, error=run.error,
+                    latency_ms=latency, calls=calls, error=run.error,
                     detail={"stripped": ablation.stripped,
                             "allowed_numbers": ablation.allowed_count},
                     hit=hit, shared_with="A" if "A" in config.systems else None,
@@ -305,7 +330,7 @@ def run_twotrack_system(config: RunConfig, items: list[Item], repeat: int,
         provider: Any = MockProvider(hallucinated_number=config.mock_hallucinated_number)
     else:
         # temperature and timeouts through the provider's own settings, as a deployment sets them
-        metered = MeteredClient(_client(config, "B"), pin_temperature=None)
+        metered = _metered(config, _client(config, "B"))
         provider = OpenAICompatProvider(model=config.model, client=metered,
                                         timeout=config.timeout,
                                         route_timeout=config.route_timeout,
@@ -314,7 +339,7 @@ def run_twotrack_system(config: RunConfig, items: list[Item], repeat: int,
     engine = make_engine(world, provider, allow_open_task=config.allow_open_task)
     try:
         for item in items:
-            run = run_twotrack(engine, world, item.text)
+            run = run_twotrack(engine, world, item.text, clock=config.clock)
             calls = [c.as_dict() for c in metered.take()] if metered else []
             errors = model_errors_of(run.response)
             evidence = twotrack_evidence(run.response)
@@ -324,8 +349,9 @@ def run_twotrack_system(config: RunConfig, items: list[Item], repeat: int,
             routed = routed_ok(item, run.response)
             records = [_record(name, item, repeat, views[name],
                                score(item, views[name], evidence),
-                               latency_ms=run.latency_ms, calls=calls, error=run.error,
-                               detail=detail, routed=routed, model_errors=errors)
+                               latency_ms=_latency(run.latency_ms, calls), calls=calls,
+                               error=run.error, detail=detail, routed=routed,
+                               model_errors=errors)
                        for name in ("B_seen", "B_text")]
             finish(_unit("twotrack", item, repeat, records,
                          [{"system": "B", **e} for e in errors], before, world))
@@ -347,6 +373,7 @@ def run_order(config: RunConfig) -> list[str]:
 
 def settings_of(config: RunConfig) -> dict[str, Any]:
     return {"max_turns": config.max_turns,
+            "max_retries": config.max_retries,
             # every call but twotrack's routing opinion: the baseline's turns and twotrack's
             # narration (and chat and agent steps)
             "timeout_s": config.timeout,
@@ -484,6 +511,22 @@ def run_benchmark(config: RunConfig, journal: Journal | None = None) -> dict[str
     return results_of(config, all_items, items, units, started)
 
 
+def unit_calls(unit: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """A question run's model calls, once: its records all carry the same ones (C's are A's,
+    B_text's are B_seen's)."""
+    return unit["records"][0]["calls"]
+
+
+def retry_counts(units: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """How much retrying the run took, each call counted once: the retries, the calls that
+    needed them, how many of those then succeeded, and the question runs they were in."""
+    retried = [[c for c in unit_calls(u) if c["attempts"] > 1] for u in units]
+    calls = [c for in_unit in retried for c in in_unit]
+    return {"retries": sum(c["attempts"] - 1 for c in calls), "retried_calls": len(calls),
+            "recovered_calls": sum(1 for c in calls if c["ok"]),
+            "question_runs": sum(1 for in_unit in retried if in_unit)}
+
+
 def results_of(config: RunConfig, all_items: list[Item], items: list[Item],
                units: list[dict[str, Any]], started: str) -> dict[str, Any]:
     """The result file from every question run in run order, however many sessions ran them."""
@@ -518,6 +561,9 @@ def results_of(config: RunConfig, all_items: list[Item], items: list[Item],
         "degraded": bool(failures),
         "failed_calls": len(failures),
         "failed_call_kinds": failure_kinds(failures),
+        # A call that succeeded after a retry fell back on nothing, so it does not degrade the
+        # run; it is counted here and on its record (attempts, retry_ms).
+        "retries": retry_counts(units),
         "data": {"rng_seed": RNG_SEED, "scale": SCALE, "today": TODAY.isoformat(),
                  "digests": digests, "unchanged": unchanged},
         "question_set": {"digest": question_digest(all_items), "total": len(all_items),
@@ -613,6 +659,9 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--lang", choices=["en", "zh"], default=None)
     parser.add_argument("--repeats", type=int, default=1)
     parser.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS)
+    parser.add_argument("--max-retries", type=int, default=DEFAULT_MAX_RETRIES,
+                        help="retries per model call after a 429, a 5xx, a timeout or a "
+                             f"connection error (default {DEFAULT_MAX_RETRIES}; 0 for none)")
     parser.add_argument("--timeout", type=_seconds, default=None,
                         help="seconds per model call: the baseline's turns and twotrack's "
                              f"narration (default ${LLM_TIMEOUT_ENV}, else {DEFAULT_TIMEOUT:g})")
@@ -664,7 +713,8 @@ def config_from_args(args: argparse.Namespace) -> RunConfig:
         api_key=(os.environ.get(KEY_ENV, "").strip() or None) if real else None,
         limit=args.limit, ids=tuple(i for i in args.ids.split(",") if i),
         category=args.category, lang=args.lang, repeats=max(1, args.repeats),
-        max_turns=args.max_turns, timeout=timeout, route_timeout=route_timeout,
+        max_turns=args.max_turns, max_retries=max(0, args.max_retries), timeout=timeout,
+        route_timeout=route_timeout,
         pin_temperature=None if args.no_temperature_pin or args.omit_temperature else 0.0,
         omit_temperature=args.omit_temperature,
         route_json_mode=not args.no_route_json_mode, allow_open_task=args.open_task,

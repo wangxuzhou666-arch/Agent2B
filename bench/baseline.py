@@ -16,6 +16,7 @@ call, what twotrack's provider calls ``UnparseableReply``).
 
 import json
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -133,10 +134,11 @@ def _assistant_turn(message: Any, calls: list[Any], turn: int) -> dict[str, Any]
 
 def run_baseline(client: Any, model: str, question: str, world: World, *,
                  max_turns: int = DEFAULT_MAX_TURNS, temperature: float | None = 0.0,
-                 timeout: float = DEFAULT_TIMEOUT) -> BaselineRun:
+                 timeout: float = DEFAULT_TIMEOUT,
+                 clock: Callable[[], float] = time.perf_counter) -> BaselineRun:
     """At most ``max_turns`` model calls; the last one is offered no tools, so it must answer.
-    ``temperature=None`` leaves it to the endpoint's default."""
-    started = time.perf_counter()
+    ``temperature=None`` leaves it to the endpoint's default. ``clock`` times the loop."""
+    started = clock()
     tools = function_specs(world)
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": BASELINE_SYSTEM.format(today=world.today.isoformat())},
@@ -176,5 +178,5 @@ def run_baseline(client: Any, model: str, question: str, world: World, *,
             if result is not None:
                 run.results.append((call.function.name, result))
             messages.append({"role": "tool", "tool_call_id": wire["id"], "content": payload})
-    run.latency_ms = round((time.perf_counter() - started) * 1000, 1)
+    run.latency_ms = round((clock() - started) * 1000, 1)
     return run

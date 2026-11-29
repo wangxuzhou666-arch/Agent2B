@@ -18,6 +18,7 @@ TODAY = date(2026, 10, 1)
 PRINCIPAL = Principal(user_id="bench", roles=frozenset({"operator"}))
 
 DEFAULT_MAX_TURNS = 6  # baseline model calls per question; the last one is offered no tools
+DEFAULT_MAX_RETRIES = 3  # per model call, after a 429, a 5xx, a timeout or a connection error
 # Seconds a model call may take when TWOTRACK_LLM_TIMEOUT_SECONDS is unset: every call but
 # twotrack's routing opinion (the baseline's turns, twotrack's narration, chat and agent steps).
 DEFAULT_TIMEOUT = 60.0

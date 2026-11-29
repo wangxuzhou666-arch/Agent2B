@@ -56,6 +56,21 @@ def degraded_warning(meta: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def retry_lines(meta: Mapping[str, Any]) -> list[str]:
+    """What retrying took. A call that succeeded after a retry does not degrade the run, so
+    this line is where it shows."""
+    counts = meta.get("retries")
+    if counts is None:  # a result file from before the harness retried
+        return []
+    limit = f"at most {meta['settings']['max_retries']} per call"
+    if not counts["retries"]:
+        return [f"- Retries: none ({limit})"]
+    return [f"- Retries: {counts['retries']} on {counts['retried_calls']} call(s) in "
+            f"{counts['question_runs']} question run(s) ({limit}); "
+            f"{counts['recovered_calls']} of those calls then succeeded, the rest are failed "
+            "calls"]
+
+
 def _pct(k: int, n: int) -> str:
     return f"{100 * k / n:.1f}%" if n else "—"
 
@@ -215,6 +230,7 @@ def render(results: Mapping[str, Any]) -> str:
         f"- Settings: temperature {settings['temperature']}{timeouts}, baseline max turns "
         f"{settings['max_turns']}, twotrack open task "
         f"{'on' if settings['allow_open_task'] else 'off'}",
+        *retry_lines(meta),
         f"- Harness {meta['harness_version']}, commit `{git.get('commit', 'unknown')[:12]}`"
         f"{' (uncommitted changes)' if git.get('dirty') else ''}",
         "",
