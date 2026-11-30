@@ -19,7 +19,7 @@ uv run python -m bench.adjudicate export bench/results/<file>.json [more.json] -
 #   --seed S            seed of the samples (default 2911)
 #   --dir DIR           verdict directory read to mark items already decided (default this one)
 
-# the decisions the click-through page handed back
+# the decisions you wrote in a verdict file (format and worked example below)
 uv run python -m bench.adjudicate import <verdicts.json> --queue <queue.json>
 #   --dir DIR    where to write (default this directory); --replace  replace differing verdicts
 
@@ -72,8 +72,8 @@ Each group is in exactly one **stratum**, the first that applies:
 The **policy** sets the two sampled sizes (a number of groups, or `all`) and the seed; failures
 and B's flagged passes are judged in full under every policy. B's flagged passes are judged in
 full because an audit found real false statements in that class and the benchmark's main
-metric is the wrong-number rate. `--all` judges every stratum in full, so anyone can adjudicate
-every answer of a run.
+metric is the wrong-number rate. `--all` queues every stratum in full, for anyone who wants to
+judge every answer of a run.
 
 A **sample**, per run and per sampled stratum: the stratum's group ids are sorted, shuffled with
 `random.Random("<seed>/<run id>/<stratum>")`, and the first N are drawn. A larger N contains the
@@ -149,7 +149,11 @@ items[]  (ordered by run, then stratum as listed above, then A/C before B, then 
   done          every answer already has a verdict with the same hash (read from --dir)
 ```
 
-## Verdicts the page hands back (`bench-verdicts/1`)
+## The verdict file (`bench-verdicts/1`)
+
+The adjudicator reads items in the queue JSON and writes the decisions in a verdict file, by
+hand or with any tool; `bench.adjudicate import` checks it against the queue and writes the
+verdict lines.
 
 ```json
 {
@@ -169,15 +173,54 @@ items[]  (ordered by run, then stratum as listed above, then A/C before B, then 
 ```
 
 `schema`, `queue_id`, `adjudicator` and `date` are required; `verdicts` and `batches` may be
-empty or left out, so a session can stop halfway and send what it decided. `outcome` sets every
-answer of the item; `outcome_seen` and `outcome_text` (both, and only on a `split` item) set
-the two B views apart. An item with `two_decisions` true takes only `outcome_seen` and
+empty or left out, so an adjudicator can stop halfway and import what is decided. `outcome`
+sets every answer of the item; `outcome_seen` and `outcome_text` (both, and only on a `split`
+item) set the two B views apart. An item with `two_decisions` true takes only `outcome_seen` and
 `outcome_text`: `outcome` on it is an error. An outcome must be one of the item's
-`allowed_verdicts`. The import reads only a queue of the current schema; an older queue is
-refused, to be exported again. A batch decision
-sets the items of the batch that this submission does not decide on its own, and never replaces
-a verdict already in the file. Unknown keys, unknown ids or batches, an item or batch decided
-twice, and a missing or malformed adjudicator or date are errors; nothing is written then.
+`allowed_verdicts`; a batch takes only `abstained`. The import reads only a queue of the current
+schema; an older queue is refused, to be exported again. A batch decision sets the items of the
+batch that this file does not decide on its own, and never replaces a verdict already in the
+verdict lines. Unknown keys, unknown ids or batches, an item or batch decided twice, and a
+missing or malformed adjudicator or date are errors; nothing is written then.
+
+### Writing one by hand
+
+```bash
+uv run python -m bench.adjudicate export bench/results/<file>.json --out queue.json
+
+# the queue id, then one line per item still to decide: its id, whether it needs a decision
+# per view, and what the scorer said
+uv run python - <<'PY'
+import json
+queue = json.load(open("queue.json", encoding="utf-8"))
+print(queue["queue_id"])
+for item in queue["items"]:
+    if not item["done"] and not item["batch"]:
+        automatic = "; ".join(f"{'+'.join(a['views'])} {a['outcome']}" for a in item["automatic"])
+        print(item["id"], "two decisions" if item["two_decisions"] else "one decision", automatic)
+PY
+```
+
+Read an item's `question`, `truth`, `answer` (with its `table` for B), `automatic` and
+`tool_outputs` in the queue, decide, and add a line for it under `verdicts` in `verdicts.json`,
+with the queue id printed above:
+
+```json
+{"schema": "bench-verdicts/1", "queue_id": "<queue id>", "adjudicator": "owner",
+ "date": "2026-11-30",
+ "verdicts": [
+   {"id": "<id of an A/C item>", "outcome": "wrong_number", "note": "12 is in no output"},
+   {"id": "<id of a B item with two decisions>", "outcome_seen": "correct",
+    "outcome_text": "abstained", "note": "only the table names the supplier"}
+ ]}
+```
+
+```bash
+uv run python -m bench.adjudicate import verdicts.json --queue queue.json
+```
+
+The import prints what it added and how many items still have an answer without a verdict;
+exporting the queue again with the same command marks what is decided `done`.
 
 ## Verdict lines (`bench-verdict/2`)
 

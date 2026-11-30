@@ -94,11 +94,11 @@ keeps the calls it already paid for. To finish it, run the same command again wi
 short is dropped and its question runs again, and the result file is built from the journal the
 same way an uninterrupted run builds it. The journal's first line records the run's identity:
 provider, model id, endpoint host, systems, repeats, question-set digest and the selected items,
-every value in `meta.settings`, the fake's settings, the commit, and the Python and harness
-versions. `--resume` refuses to start when any of them differs, and names each one. It also
-refuses when the working tree has uncommitted changes, because then the commit does not identify
-the code. Without `--resume`, an existing journal stops the run, so two runs are never mixed.
-The limit: nothing in that identity can change between sessions, so another model, another
+every value in `meta.settings`, the fake's settings, the commit, the scorer version, and the Python
+and harness versions. `--resume` refuses to start when any of them differs, and names each one. It
+also refuses when the working tree has uncommitted changes, because then the commit does not
+identify the code. Without `--resume`, an existing journal stops the run, so two runs are never
+mixed. The limit: nothing in that identity can change between sessions, so another model, another
 question set or a new commit needs a new `--out`.
 
 ### Retries
@@ -331,8 +331,12 @@ to adjudication on purpose (below), not written into the scorer.
   <verb>" and "cannot <verb>" phrases from one table of English verbs and their Chinese
   counterparts (`NEGATED_VERBS`, `CANNOT_VERBS`), so neither language lacks a verb the other
   has. First-person 没有 is not read as declining: it is as often "I did not". Not covered: any
-  phrasing outside the table (for example "the figures don't give ..."); a refusal the lexicon
-  misses reads as `incomplete` or `answered`.
+  phrasing outside the table (for example "the figures don't give ..." or "I couldn't find
+  ..."); a refusal the lexicon misses reads as `incomplete` or `answered`. It also over-reads:
+  "3 SKUs did not have any sales" reads as declining though it states a figure, and so does
+  不包括已取消 (a plain "excluding", whose English counterpart is not read). A count word used as
+  a pronoun is a claim: "Neither of the two reports tracks returns" is `answered`. These are
+  left to adjudication, not to more phrases; they apply to every system alike.
 - **Five outcomes that exclude each other.** Each answer has exactly one of correct,
   wrong_number, abstained, incomplete and answered, so the five add up to every answer. The
   abstention flag (abstention language anywhere, a correct answer with a caveat included)
@@ -362,8 +366,10 @@ So "correct" never contains a wrong number, and abstaining on an answerable ques
 correct.
 
 **Rates** are shares of all answers: the five outcomes in the headline; the breakdown adds
-Wrong-number's two parts (Unsupported and Contradiction) and the abstention flag (for answerable
-items; for unanswerable ones the Correct share is the declining share).
+Wrong-number's two parts (Unsupported and Contradiction) and the abstention flag, a share of
+every answer, answerable and unanswerable alike (on an unanswerable question it is the test of
+declining; the Correct (unanswerable) column gives the declining share of those questions
+alone).
 
 **Intervals.** The unit of analysis is the question: the repeats of one question share its
 wording, its data and the model, so they are not independent answers, and counting them as such
@@ -450,13 +456,14 @@ written.
 A file written before evidence was stored (scorer v1) is **replayed**: A's tool calls and B's
 routing decisions run again against freshly seeded data, and the replay is used only when it
 reproduces what the file records (each call's status and payload length, C's lock over A's
-payloads, B's aggregates, rows shown and data scope) and the v1 rules give back the stored
-scores from it. The gap: a replayed file can be checked only against what it recorded, not
-against the payload text itself, which v1 never stored. A same-length change to a payload number
-that no answer quotes and that collides with no other value would pass every check; it could
-change a v2 score only through a v2-only rule (a word, written arithmetic, the empty-result
-zero). A replayed file is marked as such in its report and in a comparison, since it holds what
-the replay produced, not the output the model itself read.
+payloads, B's aggregates, rows shown and data scope) and the v1 rules, applied to it, give back
+every part of the stored scores that reads the evidence (each number's role and stand-in, the
+expected numbers and names found). The gap: a replayed file can be checked only against what it
+recorded, not against the payload text itself, which v1 never stored. A same-length change to a
+payload number that no answer quotes and that collides with no other value would pass every check;
+it could change a v2 score only through a v2-only rule (a word, written arithmetic, the empty-result
+zero). A replayed file is marked as such in its report and in a comparison, since it holds what the
+replay produced, not the output the model itself read.
 
 ## Comparing models
 
@@ -494,12 +501,14 @@ Each group is in one stratum, and a policy says how much of each is judged:
 B's flagged passes are judged in full because an audit found real false statements in that
 class, and the benchmark's main metric is the wrong-number rate: B's count must be exact there.
 `--flagged-ac N|all` and `--unflagged N|all` set the two sample sizes, `--seed` their seed, and
-`--all` judges every stratum in full, so anyone can adjudicate every answer of a run. A larger
+`--all` queues every stratum in full, for anyone who wants to judge every answer of a run. A larger
 sample contains the smaller one, with the same seed.
 
 `bench.adjudicate export` writes the queue (one item per group, B's router ask-backs also as
-batches, which can only confirm them as abstained); a click-through page shows it and hands the decisions back, and `bench.adjudicate
-import` writes them to `bench/adjudications/<run id>.jsonl`, one line per answer, keyed by the
+batches, which can only confirm them as abstained). The adjudicator reads each item in the
+queue JSON and writes the decisions in a verdict JSON (by hand or with any tool; the format and
+a worked example are in `bench/adjudications/README.md`), and `bench.adjudicate import` writes
+them to `bench/adjudications/<run id>.jsonl`, one line per answer, keyed by the
 hash of what that view presented and carrying the policy it was exported under and its stratum.
 A run is completely adjudicated when every answer of every group its policy calls for has a
 verdict; the report names the policy. B's two views of one answer are one item, decided once or
@@ -522,8 +531,8 @@ many answers, failures among them, are still unjudged. Once those strata are com
 answer left unjudged is a pass, which a verdict can only turn into a failure; then, when a sample
 finds false passes for a system, the report says that system's adjudicated wrong-number rate is
 a lower bound (and its correct rate an upper bound). A comparison uses adjudicated rates only
-when every run is complete, and says which it used. The queue schema, the format the page hands
-back, the verdict lines and the report's sections: `bench/adjudications/README.md`.
+when every run is complete, and says which it used. The queue schema, the verdict file's
+format, the verdict lines and the report's sections: `bench/adjudications/README.md`.
 
 ## Budget
 
@@ -584,6 +593,13 @@ Read these before quoting a number.
   claude-haiku-5-5's answers; another model's phrasing can fall outside them. Adjudication is
   where that shows, and it is one person's judgment: there is no second adjudicator and no
   agreement figure.
+- **Re-score checks miss what the digests do not cover.** A twotrack record's digest covers its
+  result (rows, aggregates, row count) but not the routed tool, which the coincidence check and
+  the table's locator credit read, and the evidence of a C record whose run had no A has no
+  digest at all (only the count of numbers the lock allows is checked). Today a re-score under
+  the version that scored the file must give back its stored scores, which catches an edit to
+  either; a later scorer version re-scoring a v2 file has no such check, so from v3 on these
+  edits would pass.
 - **Sampled strata are estimates.** Under the default adjudication policy most passes are never
   read by a person: A and C's flagged passes and the unflagged passes are sampled, 20 groups per
   run each, and the unsampled ones keep their automatic outcome. The adjudicated rates are exact
@@ -640,8 +656,11 @@ The parser refused them, so B fell back to the rule arm and lexical search for t
 the run was degraded. The parser was changed to read such a reply: when a reply is not JSON as a
 whole, the text from its first `{` to the end is read as one object and goes through the same
 schema gate (commit `827b92f`; ADR 0002 lists what is still refused). Both models were re-run on
-that commit. This is a change to the system under test made after seeing a result; the earlier
-runs are kept for comparison.
+that commit. Only an opening brace in the prose gets such a reply refused: a closing brace there
+("use the } key") does not, since the object is still read from the first `{`. A reply that
+ends by quoting an object from the request (prose, then that object) is read as the routing
+opinion, which the old parser refused. This is a change to the system under test made after
+seeing a result; the earlier runs are kept for comparison.
 
 ## Changelog
 

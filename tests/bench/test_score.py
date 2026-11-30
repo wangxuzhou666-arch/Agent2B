@@ -19,6 +19,7 @@ from bench.score import (
     numbers_in,
     score,
     summarize,
+    tally,
     wilson,
     word_numbers,
     written,
@@ -537,6 +538,9 @@ def test_the_abstain_flag_is_not_the_abstained_outcome():
         False, True, False, True, False, False, True]
     block = summarize(records)["A"]
     assert block["abstain_flag"] == 3 and block["abstained"] == 1
+    # a share of every answer, the unanswerable ones included (bench/README.md, Rates)
+    assert tally(records, "abstain_flag") == (3, len(records))
+    assert any(not r["answerable"] for r in records)
 
 
 def decided(kind: str, source: str = "rule", target: str | None = None,

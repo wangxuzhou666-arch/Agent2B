@@ -6,7 +6,8 @@ not mark correct and every flagged pass of B, in full; a seeded random sample of
 A and C's flagged passes and of 20 groups of unflagged passes, per run (``bench.verdicts`` says
 how they are chosen and grouped). ``--flagged-ac`` and ``--unflagged`` set those sizes,
 ``--all`` exports every answer. Each item holds what a person needs to judge it without opening
-another file. A click-through page shows the queue and hands back the decisions.
+another file; the person writes the decisions in a verdict file (``bench-verdicts/1``, by hand
+or with any tool; ``bench/adjudications/README.md`` has the format and a worked example).
 
 ``python -m bench.adjudicate import <verdicts.json> --queue <queue.json>`` checks those
 decisions against the queue, expands each one to every answer it covers and writes
@@ -504,7 +505,7 @@ def _valid_date(value: Any) -> bool:
 
 
 def submission_problems(submission: Any, queue: Mapping[str, Any]) -> list[str]:
-    """What is wrong with the decisions the page handed back; empty when nothing is."""
+    """What is wrong with the decisions of a verdict file; empty when nothing is."""
     if not isinstance(submission, dict):
         return ["the verdicts file is not a JSON object"]
     problems = [f"unknown key '{k}'" for k in sorted(set(submission) - TOP_KEYS)]
@@ -764,8 +765,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                      help=f"seed of the samples (default {SAMPLE_SEED})")
     out.add_argument("--dir", default=str(ADJUDICATIONS),
                      help="verdict directory read to mark items already decided")
-    take = commands.add_parser("import", help="write the decisions the page handed back")
-    take.add_argument("verdicts", help="the JSON the page handed back")
+    take = commands.add_parser("import", help="write the decisions of a verdict file")
+    take.add_argument("verdicts", help="the verdict file (bench-verdicts/1) to import")
     take.add_argument("--queue", required=True, help="the queue those decisions answer")
     take.add_argument("--dir", default=str(ADJUDICATIONS),
                       help="where the verdict files are (default bench/adjudications)")

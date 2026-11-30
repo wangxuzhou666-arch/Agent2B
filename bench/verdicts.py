@@ -48,7 +48,7 @@ from .evidence import digest, record_key, resolve
 from .score import ABSTAIN_RE, VIEWS, abstention_kind
 
 QUEUE_SCHEMA = "bench-adjudication-queue/3"
-VERDICTS_SCHEMA = "bench-verdicts/1"  # what the click-through page hands back
+VERDICTS_SCHEMA = "bench-verdicts/1"  # the verdict file an adjudicator writes for import
 LINE_SCHEMA = "bench-verdict/2"  # one committed verdict line
 ADJUDICATIONS = Path(__file__).resolve().parent / "adjudications"
 SAMPLE_SIZE = 20  # groups drawn per run from each sampled stratum, by default
