@@ -64,6 +64,10 @@ FLAGS = {
     "words": "the answer writes a number in words",
     "zero": "the text states a zero or a negated count (no, none, zero, 没有, 零) on an "
             "answerable question",
+    "empty_zero": "on an unanswerable question, the answer shows a zero (in the text or a "
+                  "figure tile) that the scorer did not count as a claim because every result "
+                  "of the run was empty: the rule reads it as declining, which is right for "
+                  "'no such order' and wrong for a confident '0 returned orders'",
     "hedge": "abstention or hedge language in an answer that also states a figure",
     "table_credit": "an expected figure or name was found only in the table, not in the text "
                     "or the figures",
@@ -187,6 +191,11 @@ def flags_of(record: Mapping[str, Any], baseline: Mapping[str, Any] | None) -> l
                 for n in numbers)
             or NEGATED_COUNT.search(record["answer"] or "")):
         found.append("zero")
+    # on an unanswerable question a zero of an all-empty result lets the answer pass as
+    # declining; the rule cannot tell "no such order" from a confident "0 returns"
+    if not record["answerable"] and any(n["role"] != "echo" and not n.get("claim", True)
+                                        for n in numbers):
+        found.append("empty_zero")
     if ABSTAIN_RE.search(record["answer"] or "") and any(n.get("claim", True) for n in numbers):
         found.append("hedge")
     if score.get("table_credit"):

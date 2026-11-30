@@ -49,7 +49,10 @@ Each answer has a **reason**:
 - **flagged**: a pass with a risk flag: `lock_changed` (the lock removed numbers from C's
   text or B's narration), `words` (a number written in words that is not an echo), `zero` (on
   an answerable question, the text states a zero or a negated count: no, none, zero, 没有, 零;
-  a zero figure tile alone does not count), `hedge` (abstention language in an answer that
+  a zero figure tile alone does not count), `empty_zero` (on an unanswerable question, a zero
+  in the text or a figure tile that the scorer did not count as a claim because every result of
+  the run was empty: the answer passes as declining by that rule, which cannot tell "no such
+  order" from a confident "0 returned orders"), `hedge` (abstention language in an answer that
   states a figure), `table_credit` (an expected figure or name found only in B's table),
   `derived` (a supported number that no output states: derived by the scorer's pool or by
   arithmetic the answer writes out), `turn_limit` (the baseline ran out of turns).

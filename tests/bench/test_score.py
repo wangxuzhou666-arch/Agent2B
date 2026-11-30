@@ -425,6 +425,20 @@ def test_a_zero_of_an_empty_result_earns_no_credit_on_an_answerable_question():
     empty = evidence(tool="late_shipments", aggregates={"late_count": 0})
     result = score(late_item(), View(text="SUP-006 has 0 late orders."), empty)
     assert not result.correct and not result.wrong_number
+    assert result.outcome == "abstained" and result.abstained
+    assert [(n.value, n.claim) for n in result.numbers] == [(0.0, False)]
+
+
+def test_a_confident_zero_of_an_empty_result_passes_an_unanswerable_question():
+    """A limit the rule has on its own (bench/README.md, Scorer v2): it reads the zero as
+    declining, so a confident "0" for a figure no tool gives scores correct. The adjudication
+    queue flags such a pass (``empty_zero``); next to rows the same zero is a wrong number."""
+    returns = item(text="How many purchase orders were returned last month?", answerable=False)
+    text = View(text="There were 0 returned purchase orders last month.")
+    empty = evidence(tool="po_status", aggregates={"po_count": 0})
+    assert score(returns, text, empty).outcome == "correct"
+    rows = evidence(tool="po_status", rows=[{"po_id": "PO-1", "qty": 5}])
+    assert score(returns, text, rows).outcome == "wrong_number"
 
 
 def test_a_run_is_empty_only_when_it_got_results_and_every_one_matched_nothing():

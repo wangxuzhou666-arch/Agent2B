@@ -322,7 +322,11 @@ to adjudication on purpose (below), not written into the scorer.
   rows, a zero in the answer repeats what the outputs show: it is neither a claim nor a wrong
   number, and an answer to an answerable question that states nothing else is `abstained`, never
   correct and never wrong. Not covered: a zero next to results that held rows, which is read as
-  any other number.
+  any other number. Not right on its own: on an unanswerable question such an answer reads as
+  declining and scores correct, which fits "no purchase order PO-99999" but not a confident
+  "there were 0 returned orders last month" for a figure no tool gives. The rule cannot tell the
+  two apart; the adjudication queue flags every such pass (`empty_zero`), so under the default
+  policy each one of B's is judged by a person and A and C's are sampled.
 - **Abstention phrases come in pairs.** The lexicon (`ABSTAIN_PATTERNS`) builds its "does not
   <verb>" and "cannot <verb>" phrases from one table of English verbs and their Chinese
   counterparts (`NEGATED_VERBS`, `CANNOT_VERBS`), so neither language lacks a verb the other

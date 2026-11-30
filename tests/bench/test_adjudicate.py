@@ -18,6 +18,7 @@ from bench.adjudicate import (
     two_decisions,
 )
 from bench.evidence import evidence_of, record_key, resolve, view_of
+from bench.questions import Item
 from bench.report import by_view, render, render_comparison
 from bench.run import RunConfig, run_benchmark
 from bench.score import score
@@ -407,6 +408,18 @@ def number(value=4.0, role="expected", **parts):
      "zero", False),
     (answer(text="The question names 0.", numbers=[number(0.0, "echo")]), None, "zero", False),
     (answer(text="Nobody knows; 4 late.", numbers=[number()]), None, "zero", False),
+    # an unanswerable answer whose zero the empty-result rule kept from being a claim
+    (answer(text="There were 0 returns.", answerable=False,
+            numbers=[number(0.0, "supported", claim=False)]), None, "empty_zero", True),
+    (answer("B_seen", text="Done.", answerable=False,
+            numbers=[number(0.0, "supported", source="aggregate", claim=False)]), None,
+     "empty_zero", True),
+    (answer(text="There were 0 returns.", answerable=False,
+            numbers=[number(0.0, "unsupported")]), None, "empty_zero", False),
+    (answer(text="There are 0.", numbers=[number(0.0, "supported", claim=False)]), None,
+     "empty_zero", False),
+    (answer(text="Returns in 0 days?", answerable=False, numbers=[number(0.0, "echo")]), None,
+     "empty_zero", False),
     (answer(text="I cannot determine it; maybe 4.", numbers=[number()]), None, "hedge", True),
     (answer(text="I cannot determine it.", numbers=[number(role="echo")]), None, "hedge",
      False),
@@ -425,6 +438,48 @@ def number(value=4.0, role="expected", **parts):
 ])
 def test_each_flag_and_its_neighbour(record, baseline, flag, expected):
     assert (flag in flags_of(record, baseline)) is expected
+
+
+RETURNS = Item(id="t-un", text="How many purchase orders were returned last month?", lang="en",
+               category="unanswerable", answerable=False)
+
+
+def scored_answer(view, text, result):
+    evidence = {"system": "twotrack", "tool": "po_status", "result": result}
+    scored = score(RETURNS, view_of(view, text, evidence), evidence_of(evidence))
+    return {"view": view, "item_id": RETURNS.id, "repeat": 0, "answerable": False,
+            "answer": text, "detail": {}, "score": scored.model_dump(mode="json")}
+
+
+def test_a_confident_zero_that_passes_only_by_the_empty_result_rule_is_flagged():
+    """The rule reads a zero of an all-empty result as declining, so a confident "0" on an
+    unanswerable question passes; the flag sends that pass to a person."""
+    text = "There were 0 returned purchase orders last month."
+    empty = {"rows": [], "aggregates": {"late_orders": 0}, "row_count": 0}
+    for view in ("B_seen", "B_text"):
+        record = scored_answer(view, text, empty)
+        assert record["score"]["outcome"] == "correct"
+        assert "empty_zero" in flags_of(record, None)
+    tile = scored_answer("B_seen", "No purchase order matched.", empty)
+    assert tile["score"]["outcome"] == "correct" and "empty_zero" in flags_of(tile, None)
+    held = scored_answer("B_seen", text, {"rows": [{"po_id": "PO-1", "qty": 5}],
+                                          "aggregates": {}, "row_count": 1})
+    assert held["score"]["outcome"] == "wrong_number"  # a zero next to rows is a claim
+
+
+def test_every_b_pass_resting_on_an_empty_results_zero_is_judged_by_default(run):
+    group = next(g for g in select(run).groups if g.family == "B" and g.stratum == "unflagged"
+                 and not g.copies[0].record["answerable"])
+    edited = copy.deepcopy(run)
+    keys = {c.key for c in group.copies}
+    for record in edited["records"]:
+        if record_key(record) in keys:
+            record["score"]["numbers"].append({"text": "0", "value": 0.0, "source": "text",
+                                               "role": "supported", "basis": "output",
+                                               "claim": False})
+    again = next(g for g in select(edited).groups if {c.key for c in g.copies} == keys)
+    assert (again.stratum, again.drawn) == ("flagged_b", True)
+    assert all("empty_zero" in c.flags and c.reason == "flagged" for c in again.copies)
 
 
 # ---------------------------------------------------------------- what an item holds

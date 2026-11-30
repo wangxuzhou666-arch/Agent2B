@@ -453,12 +453,13 @@ FAILURE_LEGEND = (
     "Every question a system did not answer correctly in at least one repeat, with how many of "
     "its answers failed and why: `unsupported` = a number no tool output of that run backs; "
     "`contradiction` = a wrong-scope stand-in for the asked figure; `answered` = figures for "
-    "an unanswerable question; `abstained` = an answerable question declined or left without "
-    "a figure; `incomplete` = an answerable question answered without every expected figure "
-    "or name; `call failed` = a model call still failed after its retries; `error` = the "
-    "system ended with an error. The answers are in the result file's `records` (by `view`, "
-    "`item_id` and `repeat`); `uv run python -m bench.questions --jsonl` prints each question "
-    "with its truth.")
+    "an unanswerable question; `abstained` = an answerable question declined, or answered "
+    "without a figure that counts as a claim (an echo of the question does not, nor a zero when "
+    "every result of the run was empty); `incomplete` = an answerable question answered "
+    "without every expected figure or name; `call failed` = a model call still failed after "
+    "its retries; `error` = the system ended with an error. The answers are in the result "
+    "file's `records` (by `view`, `item_id` and `repeat`); `uv run python -m bench.questions "
+    "--jsonl` prints each question with its truth.")
 FAILURE_COUNTS = "A count after a reason is the number of that question's failed answers it fits."
 
 
@@ -763,9 +764,13 @@ def render(results: Mapping[str, Any], adjudication: Adjudicated | None = None) 
         "Each answer has exactly one of the five outcomes, so they add up to 100%. "
         "Wrong-number = the answer shows at least one number that is neither expected nor "
         "derivable from that run's tool outputs, or a wrong-scope stand-in for the asked "
-        "figure. Abstained = an answerable question declined or left without a figure; "
+        "figure. Abstained = an answerable question declined, or answered without a figure "
+        "that counts as a claim (an echo of the question does not count, nor a zero when every "
+        "result of the run was empty); "
         "Incomplete = an answerable question answered without every expected figure or name; "
-        "Answered = figures for an unanswerable question (Correct includes declining one). "
+        "Answered = figures for an unanswerable question (Correct includes declining one, and "
+        "an answer whose only figures are zeros of an all-empty result, which the scorer reads "
+        "as declining). "
         "Read Wrong-number together with the others: abstaining on everything scores 0% "
         f"wrong-number. {interval_note(meta)}",
     ]

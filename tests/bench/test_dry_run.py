@@ -120,6 +120,16 @@ def test_report_renders_every_section(append_run, mock_run):
     assert f"| **all abstained answers** | **{sum(kinds.values())}** |" in text
 
 
+def test_the_headline_note_says_what_an_empty_results_zero_scores(mock_run):
+    note = next(line for line in render(mock_run).splitlines() if line.startswith("Headline:"))
+    assert ("Abstained = an answerable question declined, or answered without a figure that "
+            "counts as a claim (an echo of the question does not count, nor a zero when every "
+            "result of the run was empty)") in note
+    assert ("(Correct includes declining one, and an answer whose only figures are zeros of an "
+            "all-empty result, which the scorer reads as declining)") in note
+    assert "left without a figure" not in render(mock_run)
+
+
 def test_the_outcome_columns_of_each_view_add_up_to_its_answers(mock_run, append_run):
     for results in (mock_run, append_run[1]):
         for view, block in results["summary"].items():
