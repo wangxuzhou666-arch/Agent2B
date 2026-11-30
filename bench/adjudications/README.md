@@ -81,7 +81,7 @@ B's router ask-backs (every answer `abstained`, `abstention_kind` confirm, scope
 which_report; all in the `failure` stratum) are also offered as **batches**, one per kind across
 the runs of the queue, when a kind has two or more items.
 
-## Queue (`bench-adjudication-queue/2`)
+## Queue (`bench-adjudication-queue/3`)
 
 ```text
 schema, queue_id (depends on the runs, the policy and the items, not on the time),
@@ -89,7 +89,7 @@ created_at, scorer_version, question_set_digest,
 policy   {name (default | all | custom), seed, strata {failure | flagged_b | flagged_ac |
           unflagged: "all" | N}, labels {<stratum>: text}, unit, method}
 legend   {outcomes, views, families, flags, reasons, strata (<stratum>: which groups),
-          decisions}
+          decisions, two_decisions}
 verdict_format (the input format below, as an example),
 runs[]   {run_id, file, provider, model, started_at, scorer_version, evidence (recorded |
           replayed), degraded, failed_calls, dry_run, answers,
@@ -133,6 +133,11 @@ items[]  (ordered by run, then stratum as listed above, then A/C before B, then 
   allowed_verdicts   answerable: correct, wrong_number, abstained, incomplete;
                      unanswerable: correct, wrong_number, answered
   split         true for a B item: the two views may be judged apart
+  two_decisions true for a B item whose two views the scorer judged apart: their automatic
+                outcomes differ, or a figure or name was credited only from B_seen's table
+                (`table_credit`). It takes outcome_seen and outcome_text; a single outcome
+                for it is refused, since it would give the narration what only the table
+                showed, or take from B_seen what its table did show
   batch         the batch id, or null
   evidence, run_degraded, dry_run
   done          every answer already has a verdict with the same hash (read from --dir)
@@ -160,7 +165,10 @@ items[]  (ordered by run, then stratum as listed above, then A/C before B, then 
 `schema`, `queue_id`, `adjudicator` and `date` are required; `verdicts` and `batches` may be
 empty or left out, so a session can stop halfway and send what it decided. `outcome` sets every
 answer of the item; `outcome_seen` and `outcome_text` (both, and only on a `split` item) set
-the two B views apart. An outcome must be one of the item's `allowed_verdicts`. A batch decision
+the two B views apart. An item with `two_decisions` true takes only `outcome_seen` and
+`outcome_text`: `outcome` on it is an error. An outcome must be one of the item's
+`allowed_verdicts`. The import reads only a queue of the current schema; an older queue is
+refused, to be exported again. A batch decision
 sets the items of the batch that this submission does not decide on its own, and never replaces
 a verdict already in the file. Unknown keys, unknown ids or batches, an item or batch decided
 twice, and a missing or malformed adjudicator or date are errors; nothing is written then.

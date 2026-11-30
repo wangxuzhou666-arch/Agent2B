@@ -43,7 +43,7 @@ from typing import Any
 from .evidence import digest, record_key, resolve
 from .score import ABSTAIN_RE, VIEWS, abstention_kind
 
-QUEUE_SCHEMA = "bench-adjudication-queue/2"
+QUEUE_SCHEMA = "bench-adjudication-queue/3"
 VERDICTS_SCHEMA = "bench-verdicts/1"  # what the click-through page hands back
 LINE_SCHEMA = "bench-verdict/2"  # one committed verdict line
 ADJUDICATIONS = Path(__file__).resolve().parent / "adjudications"

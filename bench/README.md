@@ -498,7 +498,10 @@ batches); a click-through page shows it and hands the decisions back, and `bench
 import` writes them to `bench/adjudications/<run id>.jsonl`, one line per answer, keyed by the
 hash of what that view presented and carrying the policy it was exported under and its stratum.
 A run is completely adjudicated when every answer of every group its policy calls for has a
-verdict; the report names the policy.
+verdict; the report names the policy. B's two views of one answer are one item, decided once or
+view by view; where the scorer judged them apart (different outcomes, or a figure credited only
+from B_seen's table), the item says so (`two_decisions`) and import refuses a single outcome for
+it, so the narration is never credited with what only the table showed.
 
 `bench.report` then shows the automatic and the adjudicated numbers side by side. The
 adjudicated numbers combine exact corrections (every verdict: the failures, B's flagged passes,

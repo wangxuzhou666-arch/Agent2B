@@ -15,6 +15,7 @@ from bench.adjudicate import (
     main,
     submission_problems,
     table_of,
+    two_decisions,
 )
 from bench.evidence import evidence_of, record_key, resolve, view_of
 from bench.report import by_view, render, render_comparison
@@ -79,11 +80,22 @@ def submission(queue, verdicts=(), batches=(), **top):
             "date": "2026-11-30", "verdicts": list(verdicts), "batches": list(batches), **top}
 
 
+def decision(item, outcome=None):
+    """A valid decision on ``item``: ``outcome`` where the item allows it, else its automatic
+    outcome; one per view where the item needs two decisions."""
+    def pick(automatic):
+        return outcome if outcome in item["allowed_verdicts"] else automatic["outcome"]
+
+    if item["two_decisions"]:
+        by = {a["views"][0]: a for a in item["automatic"]}
+        return {"id": item["id"], "outcome_seen": pick(by["B_seen"]),
+                "outcome_text": pick(by["B_text"])}
+    return {"id": item["id"], "outcome": pick(item["automatic"][0])}
+
+
 def every_verdict(queue, outcome=None):
     """One decision per item: ``outcome`` where allowed, else the automatic outcome."""
-    return [{"id": item["id"],
-             "outcome": outcome if outcome in item["allowed_verdicts"]
-             else item["automatic"][0]["outcome"]} for item in queue["items"]]
+    return [decision(item, outcome) for item in queue["items"]]
 
 
 # ---------------------------------------------------------------- what is queued
@@ -489,7 +501,7 @@ def test_a_replayed_run_is_marked(run):
 
 
 def test_the_queue_is_self_describing(run, queue):
-    assert queue["schema"] == "bench-adjudication-queue/2"
+    assert queue["schema"] == "bench-adjudication-queue/3"
     assert queue["policy"]["name"] == "default" and queue["policy"]["seed"] == 2911
     assert queue["policy"]["strata"] == {"failure": "all", "flagged_b": "all",
                                          "flagged_ac": 20, "unflagged": 20}
@@ -669,6 +681,53 @@ def test_a_split_decision_sets_each_b_view(queue, tmp_path):
     assert {line["decision"] for line in lines} == {"single" if per_view == 1 else "group"}
 
 
+@pytest.mark.parametrize(("automatic", "expected"), [
+    ([{"outcome": "correct", "table_credit": False}] * 2, False),
+    ([{"outcome": "correct", "table_credit": True}, {"outcome": "incomplete",
+                                                     "table_credit": False}], True),
+    ([{"outcome": "abstained", "table_credit": False}, {"outcome": "incomplete",
+                                                        "table_credit": False}], True),
+    ([{"outcome": "wrong_number", "table_credit": True}, {"outcome": "wrong_number",
+                                                          "table_credit": False}], True),
+    ([{"outcome": "correct", "table_credit": True}], False),  # one view: nothing to split
+])
+def test_two_views_need_two_decisions_when_scored_apart_or_credited_by_the_table(automatic,
+                                                                                 expected):
+    assert two_decisions(automatic) is expected
+
+
+def test_a_b_item_whose_views_were_scored_apart_refuses_one_outcome(queue, tmp_path):
+    for item in queue["items"]:
+        assert item["two_decisions"] is (item["split"] and two_decisions(item["automatic"]))
+    item = next(i for i in queue["items"] if i["two_decisions"] and not i["batch"])
+    by = {a["views"][0]: a for a in item["automatic"]}
+    assert by["B_seen"]["table_credit"] and by["B_seen"]["outcome"] != by["B_text"]["outcome"]
+    plain = submission(queue, [{"id": item["id"], "outcome": "correct"}])
+    assert any("needs a decision per view" in p for p in submission_problems(plain, queue))
+    with pytest.raises(Refused):
+        import_verdicts(plain, queue, tmp_path)
+    assert not list(tmp_path.iterdir())
+    import_verdicts(submission(queue, [{"id": item["id"], "outcome_seen": "correct",
+                                        "outcome_text": "incomplete"}]), queue, tmp_path)
+    assert {line["view"]: line["outcome"] for line in lines_of(tmp_path, queue)} == {
+        "B_seen": "correct", "B_text": "incomplete"}
+    agree = next(i for i in queue["items"]
+                 if i["split"] and not i["two_decisions"] and not i["batch"])
+    assert submission_problems(submission(queue, [{"id": agree["id"], "outcome": "correct"}]),
+                               queue) == []
+    assert "two_decisions" in queue["legend"] and "two_decisions" in queue["verdict_format"][
+        "rules"]
+
+
+def test_a_queue_of_another_schema_is_refused_on_import(queue, tmp_path):
+    old = {**queue, "schema": "bench-adjudication-queue/2"}
+    sent = submission(old, every_verdict(queue))
+    assert any("export the queue again" in p for p in submission_problems(sent, old))
+    with pytest.raises(Refused):
+        import_verdicts(sent, old, tmp_path)
+    assert not list(tmp_path.iterdir())
+
+
 def test_a_batch_decision_covers_its_items_not_decided_on_their_own(queue, tmp_path):
     batch = queue["batches"][0]
     alone = batch["items"][0]
@@ -797,15 +856,6 @@ def sample_rows(text):
 
 def per_view(items):
     return Counter(c["view"] for i in items for c in i["copies"])
-
-
-def decision(item, outcome=None):
-    """A valid decision on ``item``: ``outcome`` where the item allows it, else its automatic
-    outcome."""
-    def pick(automatic):
-        return outcome if outcome in item["allowed_verdicts"] else automatic["outcome"]
-
-    return {"id": item["id"], "outcome": pick(item["automatic"][0])}
 
 
 def in_full(queue):
@@ -949,8 +999,8 @@ def test_a_sample_without_false_passes_gives_an_interval_and_no_bound(run, queue
 
 def test_flagged_passes_of_b_judged_in_full_are_counts_not_estimates(run, queue, tmp_path):
     flagged = [i for i in queue["items"] if i["stratum"] == "flagged_b" and not i["batch"]]
-    decisions = [{"id": flagged[0]["id"], "outcome": "wrong_number"}]
-    decisions += [{"id": i["id"], "outcome": "correct"} for i in flagged[1:]]
+    decisions = [decision(flagged[0], "wrong_number")]
+    decisions += [decision(i, "correct") for i in flagged[1:]]
     text = render(run, judged(run, queue, tmp_path, decisions))
     row = next(line for line in text.splitlines()
                if line.startswith("| B's flagged passes | in full | B seen |"))

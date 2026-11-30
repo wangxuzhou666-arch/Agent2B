@@ -106,9 +106,14 @@ VERDICT_FORMAT = {
          "outcome_text": "<outcome for B_text>", "note": "only to judge the two views apart"},
     ],
     "batches": [{"batch": "<batch id>", "outcome": "<outcome>", "note": "confirm all"}],
-    "rules": "Every key optional except schema, queue_id, adjudicator, date. An item decided "
-             "in 'verdicts' is left out of its batch. Leave out what is not decided yet.",
+    "rules": "Every key optional except schema, queue_id, adjudicator, date. An item with "
+             "two_decisions true takes outcome_seen and outcome_text, never outcome. An item "
+             "decided in 'verdicts' is left out of its batch. Leave out what is not decided yet.",
 }
+TWO_DECISIONS_LEGEND = (
+    "true on a B item whose two views the scorer judged apart (different outcomes, or a "
+    "figure or name credited only from B_seen's table): it needs outcome_seen and outcome_text, "
+    "and a single outcome for it is refused")
 
 
 class Refused(Exception):
@@ -298,6 +303,15 @@ def automatic_of(copy: Copy, item: Item, views: list[str]) -> dict[str, Any]:
             "abstention_kind": abstention_kind(copy.record)}
 
 
+def two_decisions(automatic: Sequence[Mapping[str, Any]]) -> bool:
+    """Whether an item covering both B views needs a decision per view: the scorer gave the
+    two views different outcomes, or credited a figure or name found only in B_seen's table.
+    One outcome for both would then give the narration what only the table showed, or take
+    from B_seen what its table did show."""
+    return len(automatic) > 1 and (len({a["outcome"] for a in automatic}) > 1
+                                   or any(a["table_credit"] for a in automatic))
+
+
 def item_of(group: Group, item: Item, run: Mapping[str, Any], selection: Selection,
             done: Mapping[tuple[str, str, int], str], batch: str | None) -> dict[str, Any]:
     by_view: dict[str, Copy] = {}
@@ -340,6 +354,7 @@ def item_of(group: Group, item: Item, run: Mapping[str, Any], selection: Selecti
                                                                  c.record["repeat"]))],
         "allowed_verdicts": allowed_outcomes(item.answerable),
         "split": group.family == "B" and len(views) > 1,
+        "two_decisions": group.family == "B" and two_decisions(automatic),
         "batch": batch,
         "evidence": run["evidence"], "run_degraded": run["degraded"],
         "dry_run": run["dry_run"],
@@ -459,7 +474,8 @@ def export(named: Sequence[tuple[str, Mapping[str, Any]]], *,
         "policy": policy_entry(policy),
         "legend": {"outcomes": {k: OUTCOME_LEGEND[k] for k in OUTCOMES}, "views": VIEW_LEGEND,
                    "families": FAMILY_LABELS, "flags": FLAGS, "reasons": REASONS,
-                   "strata": STRATA, "decisions": DECISION_LEGEND},
+                   "strata": STRATA, "decisions": DECISION_LEGEND,
+                   "two_decisions": TWO_DECISIONS_LEGEND},
         "verdict_format": VERDICT_FORMAT,
         "runs": runs, "counts": counts_of(out_items, batches), "batches": batches,
         "items": out_items,
@@ -498,6 +514,10 @@ def submission_problems(submission: Any, queue: Mapping[str, Any]) -> list[str]:
         problems.append("adjudicator must be a name")
     if submission.get("date") and not _valid_date(submission["date"]):
         problems.append(f"date {submission['date']!r} is not YYYY-MM-DD")
+    if queue.get("schema") != QUEUE_SCHEMA:
+        # an older queue lacks the rules this import checks (two_decisions, batch outcomes)
+        return [*problems, f"the queue is {queue.get('schema')!r}, this import reads "
+                           f"{QUEUE_SCHEMA!r}: export the queue again"]
     items = {i["id"]: i for i in queue["items"]}
     batches = {b["id"]: b for b in queue["batches"]}
     seen: set[str] = set()
@@ -523,6 +543,10 @@ def submission_problems(submission: Any, queue: Mapping[str, Any]) -> list[str]:
                       or not {"outcome_seen", "outcome_text"} <= set(verdict)):
             problems.append(f"{where}: give outcome alone, or both outcome_seen and "
                             "outcome_text")
+            continue
+        if not split and item["two_decisions"]:
+            problems.append(f"{where}: item {item['id']} needs a decision per view (its two "
+                            "views were scored apart): give outcome_seen and outcome_text")
             continue
         for key in ("outcome_seen", "outcome_text") if split else ("outcome",):
             if verdict.get(key) not in item["allowed_verdicts"]:
