@@ -19,9 +19,15 @@ from bench.adjudicate import (
 )
 from bench.evidence import evidence_of, record_key, resolve, view_of
 from bench.questions import Item
-from bench.report import by_view, render, render_comparison
+from bench.report import (
+    ADJUDICATED_RATES,
+    COMPARED_RATES,
+    by_view,
+    render,
+    render_comparison,
+)
 from bench.run import RunConfig, run_benchmark
-from bench.score import score
+from bench.score import OUTCOMES, RATES, score
 from bench.verdicts import (
     EVERYTHING,
     LINE_SCHEMA,
@@ -30,6 +36,7 @@ from bench.verdicts import (
     VERDICTS_SCHEMA,
     Policy,
     adjudicated,
+    allowed_outcomes,
     answer_hash,
     flags_of,
     load,
@@ -1311,13 +1318,27 @@ def record_key_of(line):
     return line["view"], line["item_id"], line["repeat"]
 
 
-def test_an_adjudicated_record_reads_as_its_verdict_in_every_rate(run):
-    record = next(r for r in run["records"] if r["score"]["correct"])
-    moved = with_outcome(record, "wrong_number")["score"]
-    assert (moved["outcome"], moved["correct"], moved["wrong_number"]) == (
-        "wrong_number", False, True)
-    back = with_outcome({**record, "score": moved}, "correct")["score"]
-    assert (back["correct"], back["wrong_number"]) == (True, False)
+def test_an_adjudicated_record_reads_as_its_verdict_in_every_rate_the_tables_read(run):
+    """Every rate the adjudicated rows and differences read (the five outcomes) reads the
+    verdict, from every automatic outcome to every verdict; correct on an unanswerable
+    question too. The breakdown's parts of a wrong number (unsupported, contradiction) and the
+    abstention flag are not read from adjudicated records: a verdict does not say which part."""
+    read = {rate for rate, _ in (*ADJUDICATED_RATES, *COMPARED_RATES)}
+    assert read == set(OUTCOMES)
+    samples = {}
+    for record in run["records"]:
+        samples.setdefault((record["answerable"], record["score"]["outcome"]), record)
+    assert {outcome for _, outcome in samples} == set(OUTCOMES)
+    for (answerable, _), record in samples.items():
+        for verdict in allowed_outcomes(answerable):
+            moved = with_outcome(record, verdict)
+            assert moved["score"]["outcome"] == verdict
+            for rate in read:
+                assert RATES[rate](moved) is (verdict == rate), (record["score"]["outcome"],
+                                                                 verdict, rate)
+            assert RATES["correct_unanswerable"](moved) == (
+                None if answerable else verdict == "correct")
+            assert moved["score"]["wrong_number"] is (verdict == "wrong_number")
 
 
 def complete(results, tmp_path, outcome="correct"):
