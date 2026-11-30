@@ -130,6 +130,13 @@ def test_the_headline_note_says_what_an_empty_results_zero_scores(mock_run):
     assert "left without a figure" not in render(mock_run)
 
 
+def test_the_headline_note_says_a_number_in_words_is_never_unsupported(mock_run):
+    note = next(line for line in render(mock_run).splitlines() if line.startswith("Headline:"))
+    assert ("a number written in words that nothing backs is never Wrong-number (it is only "
+            "unchecked), though one that matches a wrong-scope figure is a stand-in like a "
+            "number in digits.") in note
+
+
 def test_the_outcome_columns_of_each_view_add_up_to_its_answers(mock_run, append_run):
     for results in (mock_run, append_run[1]):
         for view, block in results["summary"].items():
