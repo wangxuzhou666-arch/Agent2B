@@ -34,8 +34,10 @@ applied to a result file.
 """
 
 import json
+import os
 import random
 import re
+import tempfile
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -367,25 +369,128 @@ def verdict_path(directory: Path, rid: str) -> Path:
     return directory / f"{rid}.jsonl"
 
 
-def read_lines(path: Path) -> list[dict[str, Any]] | None:
-    """The verdict lines of a file, or None when there is no file."""
+LINE_TEXT = ("run_id", "view", "item_id", "answer_hash", "outcome")  # text fields a line needs
+
+
+def line_problem(line: Any) -> str | None:
+    """Why a verdict line cannot be read (a hand edit, a truncated write), or None."""
+    if not isinstance(line, dict):
+        return "not a JSON object"
+    missing = [k for k in (*LINE_TEXT, "repeat") if k not in line]
+    if missing:
+        return f"missing {', '.join(missing)}"
+    if any(not isinstance(line[k], str) for k in LINE_TEXT):
+        return "run_id, view, item_id, answer_hash and outcome must be text"
+    if line["view"] not in VIEWS:
+        return f"unknown view {line['view']!r}"
+    if isinstance(line["repeat"], bool) or not isinstance(line["repeat"], int):
+        return f"repeat {line['repeat']!r} is not a whole number"
+    if line.get("policy") is not None:
+        try:
+            policy = Policy.from_json(line["policy"])
+        except (KeyError, TypeError, ValueError, AttributeError):
+            return "malformed policy"
+        if any((policy.size(s) or 0) < 0 for s in SAMPLED):
+            return "malformed policy (a negative sample size)"
+    return None
+
+
+@dataclass
+class VerdictFile:
+    """A verdict file as read: the lines that can be read, and where and why the others
+    cannot (``<file> line <n>: <why>``)."""
+
+    lines: list[dict[str, Any]]
+    malformed: list[str]
+
+
+def read_file(path: Path) -> VerdictFile | None:
+    """A verdict file, or None when there is none. A line that is not JSON or not a verdict
+    line is reported in ``malformed``, never raised."""
     if not path.exists():
         return None
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip()]
+    lines, malformed = [], []
+    for n, text in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if not text.strip():
+            continue
+        try:
+            line = json.loads(text)
+        except ValueError:
+            malformed.append(f"{path.name} line {n}: not JSON")
+            continue
+        problem = line_problem(line)
+        if problem:
+            malformed.append(f"{path.name} line {n}: {problem}")
+        else:
+            lines.append(line)
+    return VerdictFile(lines, malformed)
+
+
+def read_lines(path: Path) -> list[dict[str, Any]] | None:
+    """The readable verdict lines of a file, or None when there is no file (``read_file``
+    also says which lines it left out)."""
+    found = read_file(path)
+    return None if found is None else found.lines
 
 
 def line_key(line: Mapping[str, Any]) -> Key:
     return line["view"], line["item_id"], int(line["repeat"])
 
 
-def write_lines(path: Path, lines: Iterable[Mapping[str, Any]]) -> None:
+def _file_text(lines: Iterable[Mapping[str, Any]]) -> str:
     order = {view: i for i, view in enumerate(VIEWS)}
     rows = sorted(lines, key=lambda line: (order[line["view"]], line["item_id"],
                                            int(line["repeat"])))
+    return "".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n" for row in rows)
+
+
+def _stage(path: Path, text: str) -> Path:
+    """``text`` written to a new file beside ``path``, flushed to disk."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("".join(json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
-                            for row in rows), encoding="utf-8")
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8") as out:
+            out.write(text)
+            out.flush()
+            os.fsync(out.fileno())
+    except BaseException:
+        Path(name).unlink(missing_ok=True)
+        raise
+    return Path(name)
+
+
+def write_files(files: Mapping[Path, Iterable[Mapping[str, Any]]]) -> None:
+    """Write verdict files, all of them or none. Each is staged beside its target, and only
+    once every one is staged are they renamed into place (a rename replaces a file whole, so
+    no reader sees a half-written one). If a rename fails, the files already replaced get
+    their old contents back. A process killed between two renames leaves each file whole,
+    old or new; importing the same decisions again then completes the rest."""
+    staged: dict[Path, Path] = {}
+    try:
+        for path, lines in files.items():
+            staged[path] = _stage(path, _file_text(lines))
+        before = {path: path.read_text(encoding="utf-8") if path.exists() else None
+                  for path in staged}
+        replaced: list[Path] = []
+        try:
+            for path, temp in staged.items():
+                os.replace(temp, path)
+                replaced.append(path)
+        except BaseException:
+            for path in replaced:
+                old = before[path]
+                if old is None:
+                    path.unlink(missing_ok=True)
+                else:
+                    os.replace(_stage(path, old), path)
+            raise
+    finally:
+        for temp in staged.values():
+            temp.unlink(missing_ok=True)
+
+
+def write_lines(path: Path, lines: Iterable[Mapping[str, Any]]) -> None:
+    write_files({path: lines})
 
 
 def with_outcome(record: Mapping[str, Any], outcome: str) -> dict[str, Any]:
@@ -438,10 +543,11 @@ class Adjudicated:
     movement: Counter[tuple[str, str, str]]  # (view, automatic, adjudicated) -> answers
     unjudged_failures: Counter[str]  # view -> answers the scorer did not mark correct that
     # hold no verdict: they keep their automatic outcome too
+    malformed: list[str]  # lines that cannot be read at all: where, and why
 
     @property
     def ignored(self) -> int:
-        return self.stale + self.unknown + self.invalid + self.duplicate
+        return self.stale + self.unknown + self.invalid + self.duplicate + len(self.malformed)
 
     def queued(self) -> tuple[int, int]:
         """(answers of the queue adjudicated, answers in the queue)."""
@@ -465,14 +571,21 @@ class Adjudicated:
         return sum(n for (_, v), n in self.unjudged.items() if v == view)
 
 
-def adjudicated(results: Mapping[str, Any],
-                lines: Sequence[Mapping[str, Any]] | None) -> Adjudicated:
-    """``results`` with the verdict ``lines`` applied (None: no verdict file)."""
+def adjudicated(results: Mapping[str, Any], lines: Sequence[Mapping[str, Any]] | None,
+                malformed: Sequence[str] = ()) -> Adjudicated:
+    """``results`` with the verdict ``lines`` applied (None: no verdict file). ``malformed``
+    names the lines of the file that could not be read (``read_file``); a line given here that
+    is not a verdict line is counted with them."""
     rid = run_id(results["meta"])
     used: dict[Key, Mapping[str, Any]] = {}
     stale = unknown = invalid = duplicate = 0
+    unread = list(malformed)
     raw = {record_key(r): r for r in results["records"]}
-    for line in lines or ():
+    for n, line in enumerate(lines or (), 1):
+        problem = line_problem(line)
+        if problem:
+            unread.append(f"line {n} given: {problem}")
+            continue
         key = line_key(line)
         record = raw.get(key)
         if line.get("run_id") != rid or record is None:
@@ -515,9 +628,11 @@ def adjudicated(results: Mapping[str, Any],
     return Adjudicated(rid, lines is not None, state, records, used, stale, unknown, invalid,
                        duplicate, policy, selection.strata, coverage, other,
                        len(raw) - len(used), unjudged, passes, judged_passes, movement,
-                       unjudged_failures)
+                       unjudged_failures, unread)
 
 
 def load(results: Mapping[str, Any], directory: Path = ADJUDICATIONS) -> Adjudicated:
     """``results`` with the verdicts committed for its run in ``directory`` applied."""
-    return adjudicated(results, read_lines(verdict_path(directory, run_id(results["meta"]))))
+    found = read_file(verdict_path(directory, run_id(results["meta"])))
+    return (adjudicated(results, None) if found is None
+            else adjudicated(results, found.lines, found.malformed))

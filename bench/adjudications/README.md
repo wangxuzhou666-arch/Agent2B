@@ -203,7 +203,25 @@ policy        {name, seed, strata {<stratum>: "all" | N}}: the policy the queue 
 Importing again what is already there changes nothing. A different outcome or note for an
 answer that has a verdict is an error unless `--replace`. The report ignores, and counts in a
 warning, a line whose answer hash no longer matches the result file, a line for an answer the
-file does not hold, and a line whose outcome no answer to that question can have.
+file does not hold, a line whose outcome no answer to that question can have, a line that cannot
+be read at all (named by file and line), and the earlier of two lines for one answer.
+
+Import writes each file whole: the new file is written beside the old one and renamed over it,
+so no reader sees a half-written file. An import that touches several runs renames their files
+only once every one is written, and if a rename fails, the files already replaced get their old
+contents back: it writes all of its files or none. (A process killed between two renames leaves
+each file whole, the old or the new; importing the same decisions again completes the rest.)
+
+A line that cannot be read (not JSON; a missing field, a view, repeat or text field of the wrong
+kind; a malformed policy) never stops a command with a traceback: the report ignores it and
+names its file and line in the warning, export treats its answer as undecided, and import
+refuses, naming the file and line, until the line is fixed or removed, since rewriting the file
+would drop it.
+
+A file holds one line per answer, and import never writes two. When a hand edit leaves two
+lines for one answer, the report uses the later one and counts the earlier one in its warning,
+and the next import keeps only the later one and says how many it dropped (`duplicate
+dropped`).
 
 ## In the report
 

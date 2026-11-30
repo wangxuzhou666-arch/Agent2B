@@ -509,6 +509,9 @@ def adjudication_header(adjudication: Adjudicated | None) -> str:
     return f"{state} under the {adjudication.policy.name} policy"
 
 
+MALFORMED_SHOWN = 5  # unreadable verdict lines named in the warning
+
+
 def ignored_warning(adjudication: Adjudicated) -> list[str]:
     if not adjudication.ignored:
         return []
@@ -517,6 +520,12 @@ def ignored_warning(adjudication: Adjudicated) -> list[str]:
              (adjudication.invalid, "with an outcome no answer to that question can have"),
              (adjudication.duplicate, "repeating an answer an earlier line decided (the later "
                                       "line is used)")]
+    malformed = adjudication.malformed
+    if malformed:
+        shown = "; ".join(malformed[:MALFORMED_SHOWN]) + (
+            f"; and {len(malformed) - MALFORMED_SHOWN} more" if len(malformed) > MALFORMED_SHOWN
+            else "")
+        parts.append((len(malformed), f"that cannot be read ({shown})"))
     return [f"> **Warning:** {adjudication.ignored} verdict line(s) ignored: "
             + "; ".join(f"{n} {why}" for n, why in parts if n) + ".", ""]
 

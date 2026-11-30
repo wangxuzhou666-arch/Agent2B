@@ -52,16 +52,18 @@ from .verdicts import (
     VERDICTS_SCHEMA,
     Copy,
     Group,
+    Key,
     Policy,
     Selection,
     adjudicated,
     allowed_outcomes,
     line_key,
+    read_file,
     read_lines,
     run_id,
     select,
     verdict_path,
-    write_lines,
+    write_files,
 )
 from .world import build_world
 
@@ -636,9 +638,14 @@ def merge(existing: Sequence[Mapping[str, Any]], new: Sequence[Mapping[str, Any]
           replace: bool) -> tuple[list[dict[str, Any]], Counter[str], list[str]]:
     """Existing lines with the new ones added: (lines, counts, conflicts). A batch line never
     replaces a verdict already there; any other line that differs from one is a conflict,
-    unless ``replace``."""
-    kept = {line_key(line): dict(line) for line in existing}
+    unless ``replace``. Two existing lines for one answer (a hand edit) keep the later one, the
+    line the report uses, and are counted as ``duplicate dropped``."""
+    kept: dict[Key, dict[str, Any]] = {}
     counts: Counter[str] = Counter()
+    for line in existing:
+        if line_key(line) in kept:
+            counts["duplicate dropped"] += 1
+        kept[line_key(line)] = dict(line)
     conflicts = []
     for line in new:
         key = line_key(line)
@@ -662,22 +669,27 @@ def merge(existing: Sequence[Mapping[str, Any]], new: Sequence[Mapping[str, Any]
 
 def import_verdicts(submission: Any, queue: Mapping[str, Any], directory: Path,
                     replace: bool = False) -> dict[str, Counter[str]]:
-    """Write the verdicts into ``directory``, one file per run; raises ``Refused``."""
+    """Write the verdicts into ``directory``, one file per run, all of them or none; raises
+    ``Refused``. A line of an existing file that cannot be read is refused with its file and
+    line: rewriting the file would drop it."""
     problems = submission_problems(submission, queue)
     if problems:
         raise Refused(problems)
     by_run: dict[str, list[dict[str, Any]]] = {}
     for line in expand(submission, queue):
         by_run.setdefault(line["run_id"], []).append(line)
-    merged, conflicts = {}, []
+    merged, conflicts, unread = {}, [], []
     for rid, lines in by_run.items():
-        existing = read_lines(verdict_path(directory, rid)) or []
-        merged[rid] = merge(existing, lines, replace)
+        found = read_file(verdict_path(directory, rid))
+        unread += found.malformed if found else []
+        merged[rid] = merge(found.lines if found else [], lines, replace)
         conflicts += merged[rid][2]
+    if unread:
+        raise Refused([*unread, f"fix or remove those lines in {directory}; nothing was "
+                                "written"])
     if conflicts:
         raise Refused([*conflicts, "pass --replace to replace them"])
-    for rid, (lines, _, _) in merged.items():
-        write_lines(verdict_path(directory, rid), lines)
+    write_files({verdict_path(directory, rid): lines for rid, (lines, _, _) in merged.items()})
     return {rid: counts for rid, (_, counts, _) in merged.items()}
 
 
@@ -789,7 +801,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _refused("no verdict was written", refused.problems)
     for rid, counts in written.items():
         print(f"{verdict_path(directory, rid)}: " + ", ".join(
-            f"{counts[k]} {k}" for k in ("added", "replaced", "unchanged", "kept") if counts[k]))
+            f"{counts[k]} {k}" for k in ("added", "replaced", "unchanged", "kept",
+                                          "duplicate dropped") if counts[k]))
     print(f"{pending(queue, directory)} of {len(queue['items'])} items of this queue still "
           "have an answer without a verdict")
     return 0

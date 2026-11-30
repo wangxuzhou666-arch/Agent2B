@@ -32,6 +32,7 @@ from bench.verdicts import (
     adjudicated,
     answer_hash,
     flags_of,
+    load,
     read_lines,
     run_id,
     select,
@@ -860,6 +861,110 @@ def test_a_batch_never_replaces_a_verdict_already_there(queue, tmp_path):
     outcomes = {line["queue_item"]: line["outcome"] for line in lines_of(tmp_path, queue)}
     assert outcomes[alone] == "correct"
     assert all(outcomes[i] == "abstained" for i in batch["items"][1:])
+
+
+# ---------------------------------------------------------------- the verdict files
+
+
+def failing_replace(monkeypatch, fail_on):
+    """``os.replace`` in bench.verdicts failing on its ``fail_on``-th call only."""
+    import bench.verdicts as module
+    real, calls = module.os.replace, []
+
+    def replace(source, target):
+        calls.append(target)
+        if len(calls) == fail_on:
+            raise OSError("disk full")
+        return real(source, target)
+
+    monkeypatch.setattr(module.os, "replace", replace)
+
+
+def test_a_failed_write_leaves_the_verdict_file_as_it_was(queue, tmp_path, monkeypatch):
+    first, second = queue["items"][0], queue["items"][1]
+    import_verdicts(submission(queue, [decision(first)]), queue, tmp_path)
+    path = verdict_path(tmp_path, queue["runs"][0]["run_id"])
+    before = path.read_text(encoding="utf-8")
+    failing_replace(monkeypatch, 1)
+    with pytest.raises(OSError):
+        import_verdicts(submission(queue, [decision(second)]), queue, tmp_path)
+    assert path.read_text(encoding="utf-8") == before
+    assert [p.name for p in tmp_path.iterdir()] == [path.name]  # no temporary file left
+
+
+@pytest.mark.parametrize("held", [True, False])
+def test_an_import_into_two_runs_writes_both_files_or_neither(run, tmp_path, monkeypatch, held):
+    queue = export([("one.json", run), ("two.json", other_run(run))], verdicts=None, now=NOW)
+    one, two = (next(i for i in queue["items"] if i["run_id"] == r["run_id"])
+                for r in queue["runs"])
+    paths = [verdict_path(tmp_path, r["run_id"]) for r in queue["runs"]]
+    if held:  # the first run's file is there already: a failed import gives it back
+        import_verdicts(submission(queue, [decision(one, "wrong_number")]), queue, tmp_path)
+    before = {p: p.read_text(encoding="utf-8") for p in paths if p.exists()}
+    failing_replace(monkeypatch, 2)
+    both = submission(queue, [decision(one, "wrong_number"), decision(two)])
+    with pytest.raises(OSError):
+        import_verdicts(both, queue, tmp_path)
+    assert {p: p.read_text(encoding="utf-8") for p in paths if p.exists()} == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == sorted(p.name for p in before)
+    monkeypatch.undo()
+    import_verdicts(both, queue, tmp_path)
+    assert all(p.exists() for p in paths)
+
+
+def test_a_line_that_cannot_be_read_is_reported_with_its_file_and_line(run, queue, tmp_path):
+    item = ac_item(queue)
+    import_verdicts(submission(queue, [decision(item, "correct")]), queue, tmp_path)
+    path = verdict_path(tmp_path, queue["runs"][0]["run_id"])
+    good = path.read_text(encoding="utf-8").splitlines()
+    line = json.loads(good[0])
+    bad = ["{not json", json.dumps({"view": "A"}),
+           json.dumps({**line, "policy": {"name": "x", "seed": "s", "strata": {}}}),
+           json.dumps({**line, "policy": {**line["policy"], "strata": {
+               **line["policy"]["strata"], "unflagged": -1}}}),
+           json.dumps({**line, "repeat": "0"})]
+    path.write_text("\n".join([*good, *bad]) + "\n", encoding="utf-8")
+    applied = load(run, tmp_path)
+    n = len(good)
+    assert applied.malformed == [
+        f"{path.name} line {n + 1}: not JSON",
+        f"{path.name} line {n + 2}: missing run_id, item_id, answer_hash, outcome, repeat",
+        f"{path.name} line {n + 3}: malformed policy",
+        f"{path.name} line {n + 4}: malformed policy (a negative sample size)",
+        f"{path.name} line {n + 5}: repeat '0' is not a whole number"]
+    assert len(applied.used) == n and applied.ignored == len(bad)
+    text = render(run, applied)
+    assert (f"{len(bad)} verdict line(s) ignored: {len(bad)} that cannot be read ({path.name} "
+            f"line {n + 1}: not JSON; ") in text
+    before = path.read_text(encoding="utf-8")
+    with pytest.raises(Refused) as refused:
+        import_verdicts(submission(queue, [decision(queue["items"][0])]), queue, tmp_path)
+    assert refused.value.problems[:len(bad)] == applied.malformed
+    assert path.read_text(encoding="utf-8") == before
+    again = export([("run.json", run)], verdicts=tmp_path, now=NOW)
+    assert next(i for i in again["items"] if i["id"] == item["id"])["done"]
+    given = adjudicated(run, [line, {"view": "A"}, "text"])
+    assert given.malformed == ["line 2 given: missing run_id, item_id, answer_hash, outcome, "
+                               "repeat", "line 3 given: not a JSON object"]
+
+
+def test_two_lines_for_one_answer_keep_the_later_in_the_report_and_on_import(run, queue,
+                                                                            tmp_path):
+    item = ac_item(queue)
+    other = next(i for i in queue["items"] if i["id"] != item["id"])
+    import_verdicts(submission(queue, [decision(item, "correct")]), queue, tmp_path)
+    path = verdict_path(tmp_path, queue["runs"][0]["run_id"])
+    first = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    with path.open("a", encoding="utf-8") as out:
+        out.write(json.dumps({**first, "outcome": "wrong_number"}) + "\n")
+    applied = load(run, tmp_path)
+    assert applied.duplicate == 1
+    assert applied.used[record_key_of(first)]["outcome"] == "wrong_number"
+    rid = queue["runs"][0]["run_id"]
+    counts = import_verdicts(submission(queue, [decision(other)]), queue, tmp_path)
+    assert counts[rid]["duplicate dropped"] == 1
+    held = [x for x in read_lines(path) if record_key_of(x) == record_key_of(first)]
+    assert [x["outcome"] for x in held] == ["wrong_number"]
 
 
 def test_adjudication_can_stop_halfway_and_continue(run, queue, tmp_path):
