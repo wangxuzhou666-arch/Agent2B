@@ -15,7 +15,9 @@ on your machine, what each case and each abuse scenario proves, and what it does
   holds its contract with an agent loop in it. It shows nothing about how well any model explores.
 - **The three tiers are never mixed.** Every trace and every summary line says which one it ran on.
 - **The real-model tier has not been run yet.** [Real model](#real-model-not-run-yet) has the
-  commands. Until someone runs them, nothing here is a statement about a real model.
+  commands. Until someone runs them, nothing here is a statement about a real model. The
+  [wrong-number benchmark](results/2026-11-29-claude-haiku-sonnet.md) has run on two Claude
+  models, but it measures the fixed-flow track and does not start Pi, so it is not this tier.
 
 ## The three tiers
 

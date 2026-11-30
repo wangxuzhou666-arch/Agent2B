@@ -74,7 +74,7 @@ The default uses a **mock model and template answers**. This exact open-ended re
 Several orders from SUP-001 are slipping, SKU-10053 among them. Work out what that puts at risk and propose what to do.
 ```
 
-Use the wording as shown. [Evidence and walkthrough](docs/EVIDENCE.md) distinguish the verified execution path from real-model effectiveness, which has not yet been evaluated.
+Use the wording as shown. [Evidence and walkthrough](docs/EVIDENCE.md) distinguish the verified execution path from real-model effectiveness. The fixed-flow track has been [measured on two Claude models](docs/results/2026-11-29-claude-haiku-sonnet.md); exploration on a real model has not been evaluated yet.
 
 <details>
 <summary>Stop, check or connect a model</summary>
@@ -104,6 +104,6 @@ For larger changes, describe the use case and expected outcome in [Issues](https
 
 ## Verification and license
 
-Automated checks cover the backend, frontend, browser flows, tool boundaries and Docker demo. The default demo verifies the execution path, not real-model effectiveness; numeric checks do not guarantee semantic correctness. [Evidence](docs/EVIDENCE.md) · [Known limits](SECURITY.md#known-limits)
+Automated checks cover the backend, frontend, browser flows, tool boundaries and Docker demo. The default demo verifies the execution path, not real-model effectiveness; numeric checks do not guarantee semantic correctness. The [benchmark on two Claude models](docs/results/2026-11-29-claude-haiku-sonnet.md) has a case of it: zeros from a report filtered to one status, narrated as facts about every order. [Evidence](docs/EVIDENCE.md) · [Known limits](SECURITY.md#known-limits)
 
 [Apache-2.0](LICENSE) · [Third-party notices](NOTICE)

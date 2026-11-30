@@ -4,8 +4,9 @@ twotrack's thesis is *LLMs route and narrate; code computes*. This benchmark mea
 buys a user: how often an answer shows a number that is wrong, compared with a standard
 tool-calling agent that has the same model, the same tools and the same data.
 
-This repository publishes no results. This document is the benchmark's design and the way to run
-it. Numbers from the harness may be quoted only from a real run (`--provider openai_compat`),
+Published results live in [`docs/results/`](../docs/results/), one page per set of runs: so far
+[two Claude models on 2026-11-29](../docs/results/2026-11-29-claude-haiku-sonnet.md). This document
+is the benchmark's design and the way to run it. Numbers from the harness may be quoted only from a real run (`--provider openai_compat`),
 with the model id, date, commit and question-set digest that the result file records, and with
 the other outcomes (Correct, Abstained, Incomplete, Answered) next to the wrong-number rate. A
 dry run (`--provider mock`) tests the harness and says so at the top of its report; nothing from

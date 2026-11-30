@@ -49,11 +49,17 @@ security-relevant ones are also in [SECURITY.md](SECURITY.md).
   OpenAI-compatible endpoint.
   Some models reject a non-default temperature; set TWOTRACK_LLM_TEMPERATURE=omit to leave it out of requests.
   The Pi worker sends none.
-- **No real-model benchmark yet.** The harness is built and tested against the mock provider only
-  ([bench/README.md](bench/README.md)). A real run needs an endpoint, a key and an approved
-  budget, and nothing is claimed until one is documented in its own file. The same holds for
-  exploration: it is tested with the real Pi worker against the mock and scripted models, and no
-  run against a real model is documented yet.
+- **The wrong-number benchmark has run on two models, unadjudicated.** Claude Haiku 5.5 and
+  Sonnet 5.5, 85 questions, 3 repeats ([results](docs/results/2026-11-29-claude-haiku-sonnet.md)).
+  Every figure there is the automatic scorer's. A sampled human check of its passes would bound
+  how many false statements it misses, and none has been done. Exploration is tested with the
+  real Pi worker against the mock and scripted models, and no run against a real model is
+  documented yet.
+- **The narrator states a filtered report's zeros as facts.** When a report is filtered to one
+  status, the counts for the other statuses are zero by construction, and the narrator has said
+  "no orders are in draft, open, received or cancelled status" about data that holds 275 of
+  them ([results](docs/results/2026-11-29-claude-haiku-sonnet.md#what-the-scorer-cannot-see)).
+  The narrator needs to know which counts a filter emptied, or not to receive them.
 - **Streamed tool arguments are untested.** The mock endpoint sends a call's arguments whole, in
   one delta (`tests/explore/test_endpoint.py` asserts that), so no test streams them in pieces.
   The worker reports a call that Pi refused after a reply cut off at the model's length limit
