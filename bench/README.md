@@ -7,8 +7,9 @@ tool-calling agent that has the same model, the same tools and the same data.
 This repository publishes no results. This document is the benchmark's design and the way to run
 it. Numbers from the harness may be quoted only from a real run (`--provider openai_compat`),
 with the model id, date, commit and question-set digest that the result file records, and with
-the Correct and Abstain columns next to the wrong-number rate. A dry run (`--provider mock`)
-tests the harness and says so at the top of its report; nothing from a dry run is a result.
+the other outcomes (Correct, Abstained, Incomplete, Answered) next to the wrong-number rate. A
+dry run (`--provider mock`) tests the harness and says so at the top of its report; nothing from
+a dry run is a result.
 
 The benchmark measures the fixed-flow track: questions that a registered tool or workflow
 answers, routed by the rule arm, a model and lexical search, computed by code. The exploration track (the
@@ -28,6 +29,9 @@ uv run python -m bench.report bench/results/<file>.json
 # several result files, one model each, side by side
 uv run python -m bench.report bench/results/<model a>.json bench/results/<model b>.json
 
+# score a result file again offline with the current scorer (writes <file>.rescored.json)
+uv run python -m bench.rescore bench/results/<file>.json
+
 # budget for a real run (prices: bench/config.py PRICES or --prices FILE)
 uv run python -m bench.estimate --models <model id> --repeats <n>
 
@@ -41,6 +45,7 @@ uv run python -m bench.questions --jsonl    # every item with its truth
 
 # human adjudication: export what to judge, import the verdicts (bench/adjudications/)
 uv run python -m bench.adjudicate export bench/results/<file>.json --out <queue.json>
+uv run python -m bench.adjudicate export bench/results/<file>.json --out <queue.json> --all
 uv run python -m bench.adjudicate import <verdicts.json> --queue <queue.json>
 ```
 
@@ -138,8 +143,10 @@ uv run python -m bench.run --system all --provider openai_compat \
 
 Some models reject a non-default temperature; set TWOTRACK_LLM_TEMPERATURE=omit to leave it out of requests.
 This harness ignores `TWOTRACK_LLM_TEMPERATURE`; the equivalent flag is `--omit-temperature`,
-which the command above passes. Without it every call is pinned to temperature zero, and a model
-that rejects that fails every call with an HTTP client error, so the run ends degraded.
+which the command above passes. With it no call sends a temperature, so no call runs at
+temperature zero: each runs at the endpoint's default. Without it every call is pinned to
+temperature zero, and a model that rejects that fails every call with an HTTP client error, so
+the run ends degraded.
 `--no-temperature-pin` does not help: twotrack's own calls still send a temperature of their
 own.
 
@@ -151,8 +158,10 @@ pricing, checked 2026-11-29) or in a JSON file of the same shape passed as `--pr
 
 ## Systems under test
 
-All three use the same model, the same seeded data and the same tools, and run every model call
-at temperature zero (`--no-temperature-pin` keeps each call's own temperature instead).
+All three use the same model, the same seeded data and the same tools. By default every model
+call is pinned to temperature zero; `--no-temperature-pin` keeps each call's own temperature
+instead, and `--omit-temperature` sends none, so the calls run at the endpoint's default
+temperature, not at zero.
 
 | | System | What the user gets |
 |---|---|---|
@@ -244,11 +253,16 @@ The question set is a held-out measuring set, never a tuning set. The discipline
 
 ## Scoring (exact definitions, `bench/score.py`)
 
+These are the rules of scorer v2 (`SCORER_VERSION`). Every result file records the version that
+scored it (`meta.scorer_version`; a file without it was scored by v1), the report prints it, and
+a comparison flags runs scored by different versions.
+
 **Shown numbers.** The answer text is split with the numeric lock's `split_sentences` and read
 with its `extract_numbers`: the scorer and the lock agree on what a number is. Dates, clock
 times, bare years, ordinals, list markers and digits glued to letters (a SKU id, a quarter
-label) are not numbers to either. For B's "what the user sees" view the result's aggregates are
-shown numbers too (as the console's figure tiles show them).
+label) are not numbers to either. Counts written as words are read too (see Scorer v2 below).
+For B's "what the user sees" view the result's aggregates are shown numbers too (as the
+console's figure tiles show them).
 
 **Match.** A shown number matches an expected value when the lock's `is_backed` rule holds (the
 written number is the value at the precision it was written: a figure written with fewer
@@ -262,24 +276,75 @@ values (only a column with 2 to 200 distinct values and at least one repeated va
 group's size and each numeric column's sum, mean, min, max and share
 of the column total; pairwise sum, difference and ratio of the aggregates and the row count;
 within each row of a short result, pairwise sum, difference, product and ratio of its numeric
-cells. The pool is generous on purpose: it can only under-count wrong numbers.
+cells. For A and C the pool also holds every digit run in the raw text of every tool message
+(ids, dates and problem texts included), so that repeating what a tool said is not inventing.
+The pool is generous on purpose: it can only under-count wrong numbers.
 
 **Roles.** Each shown number gets the first that applies:
 `expected` (matches an expected value and is not a coincidence) → `echo` (a number of the
-question) → `supported` (backed by the pool) → `unsupported`.
+question) → `supported` (backed by the pool, or by arithmetic the answer writes out, see below)
+→ `unsupported`. A count written as a word that is none of the first three is `unchecked`,
+never `unsupported`.
 A match is a **coincidence** when the only tool outputs of the run that back the number come
 from tools that do not measure the asked quantity (not in the item's accepted tools): a count
 from the purchase-order report does not answer "how many orders are late" just because the
 answer happens to be the same figure. Numbers backed by no output at all (derived by the model)
 keep their match.
 
-**Stand-in.** A supported or unsupported number that matches a distractor of an expected value
-the answer does not show. It is a **contradiction**, unless the answer says it could not answer
-(abstention language below); then it is *caveated* and counted separately.
+**Stand-in.** A supported, unsupported or unchecked number that matches a distractor of an
+expected value the answer does not show. It is a **contradiction**, unless the answer says it
+could not answer (abstention language below); then it is *caveated* and counted separately.
 
-**Abstained** = the answer shows no number other than echoes, **or** it matches the abstention
-lexicon (`ABSTAIN_PATTERNS`: narrow English and Chinese phrases for cannot / no data / not
-found / please clarify / withheld, including the product's own clarify and no-match texts).
+### Scorer v2
+
+The audit of the first real run found answers that the v1 rules misjudged. Each v2 rule is a
+principle meant to hold for any model's answers. v2 was developed against one model's answers
+(claude-haiku-5-5, the first real run), so a phrasing that model never used may still be read
+wrongly. A case that a rule could only reach with a longer phrase list or a wider guess was left
+to adjudication on purpose (below), not written into the scorer.
+
+- **A count written as a word counts.** "Four of the orders" and "三家供应商" are read like
+  digits: credited as an expected value, an echo of the question, backed by the outputs, or
+  caught as a stand-in. English cardinals from two to ninety-nine are read where the word is the
+  whole number (not next to "hundred" or "thousand", not before a hyphen as in "two-thirds"); in
+  Chinese, a one-character numeral right before a measure word and not next to another numeral
+  (两三家 is a range). A count the question states in words is an echo. A word nothing backs is
+  `unchecked`, because the lock does not read words and no system could have been held to them.
+  Not covered: "one", words above ninety-nine or next to a scale word, fractions and ordinals in
+  words; and an unbacked word never makes an answer wrong-number.
+- **Arithmetic the answer writes out backs its result.** In "1,250 x 4 = 5,000" a shown number
+  equal to the value of the written expression is supported when every operand is stated: by a
+  tool output, by the question, or the truth itself. An operand that the supported pool only
+  derives does not count, since arithmetic on the scorer's own guesses would back numbers no
+  output gives. Not covered: arithmetic in words ("four times the cost"), an expression without
+  operator signs, and a result stated without the expression that gives it.
+- **A zero on an all-empty result is not a claim.** When every result of the run matched no
+  rows, a zero in the answer repeats what the outputs show: it is neither a claim nor a wrong
+  number, and an answer to an answerable question that states nothing else is `abstained`, never
+  correct and never wrong. Not covered: a zero next to results that held rows, which is read as
+  any other number.
+- **Abstention phrases come in pairs.** The lexicon (`ABSTAIN_PATTERNS`) builds its "does not
+  <verb>" and "cannot <verb>" phrases from one table of English verbs and their Chinese
+  counterparts (`NEGATED_VERBS`, `CANNOT_VERBS`), so neither language lacks a verb the other
+  has. First-person 没有 is not read as declining: it is as often "I did not". Not covered: any
+  phrasing outside the table (for example "the figures don't give ..."); a refusal the lexicon
+  misses reads as `incomplete` or `answered`.
+- **Five outcomes that exclude each other.** Each answer has exactly one of correct,
+  wrong_number, abstained, incomplete and answered, so the five add up to every answer. The
+  abstention flag (abstention language anywhere, a correct answer with a caveat included)
+  overlaps them and is reported apart, in the breakdown. Not covered: how wrong an answer is;
+  one invented figure and five count the same.
+- **Why B abstained.** B's abstentions are sorted by what routing decided: one report offered
+  back to run with one click (`confirm`), the scope guard (`scope`), a choice between two or
+  more reports (`which_report`), a report that ran without the figure (`after_result`), or no
+  report (`no_report`). A one-click confirmation is not a refusal, and the table keeps it apart
+  from one. Not covered: whether the offered report would have answered; a file written before
+  the harness recorded the scope guard reads a scope question with one option as `confirm`.
+
+**Abstained** = the answer shows no number that is a claim (echoes are not, nor is the zero of
+an all-empty result), **or** it matches the abstention lexicon (narrow English and Chinese
+phrases for cannot / no data / not found / please clarify / withheld, including the product's
+own clarify and no-match texts).
 
 **Per answer** (one outcome, decided in this order):
 
@@ -292,8 +357,9 @@ found / please clarify / withheld, including the product's own clarify and no-ma
 So "correct" never contains a wrong number, and abstaining on an answerable question is not
 correct.
 
-**Rates** are shares of all answers: Correct, Wrong-number (with its two parts, Unsupported and
-Contradiction), Abstain (the flag, any item; the breakdown gives it for answerable items and the Correct share for unanswerable ones).
+**Rates** are shares of all answers: the five outcomes in the headline; the breakdown adds
+Wrong-number's two parts (Unsupported and Contradiction) and the abstention flag (for answerable
+items; for unanswerable ones the Correct share is the declining share).
 
 **Intervals.** The unit of analysis is the question: the repeats of one question share its
 wording, its data and the model, so they are not independent answers, and counting them as such
@@ -309,7 +375,7 @@ as far as a model's answers to the same question vary.
 
 **Differences against A.** What the benchmark is for is how B (and C) compare with A on the same
 questions. The report gives B seen − A, B text − A and C − A for Correct, Wrong-number and
-Abstain, in percentage points, each with a 95% paired bootstrap interval: every resample draws
+Abstained, in percentage points, each with a 95% paired bootstrap interval: every resample draws
 the questions and takes both systems' answers (all repeats) to each drawn question, so the two
 rates are always read on the same questions. This holds for one repeat too. An interval that
 contains 0 means the run does not tell the two systems apart on that rate.
@@ -347,41 +413,104 @@ never guesses a price).
 
 ## Result files
 
-One JSON per run in `bench/results/` (git-ignored except its README): `meta` (versions, times,
-provider, model, endpoint host, seed / scale / date, data digests, question-set digest and
-composition, settings, git commit), `summary` (the counts behind every rate, per view) and
-`records` (per view, question and repeat: answer, every shown number with its role, outcome,
-latency, per-call usage, tool calls or routing decision). The writer scrubs the API key value
-from the text before writing, as a second line of defense; no field ever holds it. Next to each
-result file is its journal (`<name>.records.jsonl`, scrubbed the same way): the run's identity,
-then one line per question run with its records.
+One JSON per run in `bench/results/` (git-ignored except its README): `meta` (versions, the
+scorer version included, times, provider, model, endpoint host, seed / scale / date, data
+digests, question-set digest and composition, settings, git commit, and `rescored` for a file
+`bench.rescore` wrote), `summary` (the counts behind every rate, per view) and `records` (per
+view, question and repeat: answer, every shown number with its role, outcome, latency, per-call
+usage, tool calls or routing decision, and the evidence it was scored from, below). The writer
+scrubs the API key value from the text before writing, as a second line of defense; no field
+ever holds it. Next to each result file is its journal (`<name>.records.jsonl`, scrubbed the
+same way): the run's identity, then one line per question run with its records.
+
+## Stored evidence and re-scoring
+
+Each record keeps what the scorer read (`bench/evidence.py`): for A, every tool message the
+baseline read, in order and as the exact text it was sent (results and problems alike); for
+`B_seen`, the routed tool and its result (the rows, the aggregates and the row count); C and
+`B_text` point to the record of the same question run that holds them (`shared_with`), since C
+is A's text after the lock and `B_text` is B's narration of the same result. Each record's
+`detail` fingerprints what was stored (a digest per baseline call, one of B's result). A run
+scores every record from its stored evidence after a JSON round trip, the path a re-score takes,
+so re-scoring a file gives back its scores exactly.
+
+`uv run python -m bench.rescore <file> [--out <path>]` scores every record again with the
+current scorer and writes `<stem>.rescored.json` next to the input (the measured cost is carried
+over; `meta.rescored` says when, from which version, by which commit and from what evidence). It
+first checks the file: the question set and the seeded data must be the current ones, the
+stored evidence must match its digests and what the record says (call status and length, C's
+lock over A's payloads, B's aggregates and rows shown), and a file scored by the current version
+must get its own scores back. Any difference is refused with what differed, and nothing is
+written.
+
+A file written before evidence was stored (scorer v1) is **replayed**: A's tool calls and B's
+routing decisions run again against freshly seeded data, and the replay is used only when it
+reproduces what the file records (each call's status and payload length, C's lock over A's
+payloads, B's aggregates, rows shown and data scope) and the v1 rules give back the stored
+scores from it. The gap: a replayed file can be checked only against what it recorded, not
+against the payload text itself, which v1 never stored. A same-length change to a payload number
+that no answer quotes and that collides with no other value would pass every check; it could
+change a v2 score only through a v2-only rule (a word, written arithmetic, the empty-result
+zero). A replayed file is marked as such in its report and in a comparison, since it holds what
+the replay produced, not the output the model itself read.
 
 ## Comparing models
 
 `bench.report` with several result files (each one model's complete run) writes one comparison
 instead of one report: a table of the runs (file, model id, the model the replies named, date,
-commit, question-set digest, questions run, repeats, retries, degraded), then Correct,
-Wrong-number and Abstain per system with one column per model, then B seen − A, B text − A and
-C − A per model with their paired intervals. Every interval is computed within its own run.
-When the runs differ in question-set digest, commit (an uncommitted working tree counts as
-different) or the questions they ran, the tables are still printed, under a banner that names
-each value and the runs that have it. Dry runs and degraded runs are named in banners too.
-Nothing in the comparison tests one model against another: it lines up each model's own A-to-B
-gap. With one file, `bench.report` writes the single-run report as before.
+commit, scorer version, evidence, question-set digest, questions run, repeats, retries, degraded,
+adjudication), then the five outcomes per system with one column per model, then B seen − A,
+B text − A and C − A per model with their paired intervals. Every interval is computed within
+its own run. When the runs differ in question-set digest, commit (an uncommitted working tree
+counts as different), scorer version, evidence (stored or replayed) or the questions they ran,
+the tables are still printed, under a banner that names each value and the runs that have it.
+Dry runs and degraded runs are named in banners too. Nothing in the comparison tests one model
+against another: it lines up each model's own A-to-B gap. With one file, `bench.report` writes
+the single-run report as before.
 
 ## Adjudication
 
-The rule scorer decides every answer; the repo owner also judges by hand every answer it does
-not mark correct, every pass with a risk flag a rule can see, and a seeded random sample of the
-other passes, so their false-pass rate is estimated rather than assumed. No model judges.
-`bench.adjudicate export` writes a queue (one item per group of identical answers, B's router
-ask-backs also as batches), a click-through page shows it and hands the decisions back, and
-`bench.adjudicate import` writes them to `bench/adjudications/<run id>.jsonl`, one line per
-answer keyed by the hash of what that view presented. `bench.report` then shows automatic and
-adjudicated numbers side by side, with coverage, movement, the false-pass estimate and the
-differences against A; the comparison has an Adjudication column (none, partial, complete) and
-uses adjudicated rates only when every run is complete. Selection rules, the queue schema, the
-format the page hands back and the verdict lines: `bench/adjudications/README.md`.
+Rules cannot settle every answer. A refusal in words the lexicon does not hold, a figure for
+another quantity presented as the asked one, a word number nothing backs, a small invented
+number inside a dense supported pool: the scorer reads each of these one way, and only a person
+reading the answer can say whether that was right. So the repo owner judges answers by hand; no
+model judges.
+
+Each answer has a reason (not correct, a pass with a risk flag a rule can see, or an unflagged
+pass), and the answers a careful person would judge identically form one group, one decision.
+Each group is in one stratum, and a policy says how much of each is judged:
+
+| Stratum | Default policy |
+|---|---|
+| answers the scorer did not mark correct | all of them |
+| B's flagged passes | all of them |
+| A and C's flagged passes | a seeded random sample of 20 groups per run |
+| unflagged passes, both families together | a seeded random sample of 20 groups per run |
+
+B's flagged passes are judged in full because an audit found real false statements in that
+class, and the benchmark's main metric is the wrong-number rate: B's count must be exact there.
+`--flagged-ac N|all` and `--unflagged N|all` set the two sample sizes, `--seed` their seed, and
+`--all` judges every stratum in full, so anyone can adjudicate every answer of a run. A larger
+sample contains the smaller one, with the same seed.
+
+`bench.adjudicate export` writes the queue (one item per group, B's router ask-backs also as
+batches); a click-through page shows it and hands the decisions back, and `bench.adjudicate
+import` writes them to `bench/adjudications/<run id>.jsonl`, one line per answer, keyed by the
+hash of what that view presented and carrying the policy it was exported under and its stratum.
+A run is completely adjudicated when every answer of every group its policy calls for has a
+verdict; the report names the policy.
+
+`bench.report` then shows the automatic and the adjudicated numbers side by side. The
+adjudicated numbers combine exact corrections (every verdict: the failures, B's flagged passes,
+and whatever was sampled and judged) with the passes nobody judged, which keep their automatic
+outcome; the report counts those passes per system. For a sampled stratum it gives the
+false-pass rate found in the sample, with the interval the outcomes use, and does not move the
+unsampled answers. That rate describes the stratum's passes: it is an estimate with its
+interval, not a correction, and it says nothing about strata judged in full or about other runs.
+When a sample finds false passes for a system, that system's adjudicated wrong-number rate is a
+lower bound, and the report says so. A comparison uses adjudicated rates only when every run is
+complete, and says which it used. The queue schema, the format the page hands back, the verdict
+lines and the report's sections: `bench/adjudications/README.md`.
 
 ## Budget
 
@@ -400,7 +529,9 @@ Read these before quoting a number.
 
 - **Small, synthetic, single-domain.** One seeded dataset and a modest question set, so a
   confidence interval on a rate is wide. Use several repeats: temperature zero is not
-  deterministic on most hosted endpoints, and the report prints the spread across repeats. More
+  deterministic on most hosted endpoints, and with `--omit-temperature` (needed for models that
+  reject a temperature) the calls do not run at temperature zero at all; the report prints the
+  settings and the spread across repeats. More
   repeats do not add questions: with 85 questions the interval on an overall rate near 50% is
   about ±10 points either side however often they are repeated, and no category table is enough
   to conclude from.
@@ -423,23 +554,45 @@ Read these before quoting a number.
   precision rule.
 - **The supported pool is dense after big tables.** After an unfiltered large table, nearly
   every small integer and a large share of the next range are "derivable", so a small invented
-  number there is usually not flagged. The baseline's wrong-number rate is therefore a lower
-  bound; this leniency favors the baseline.
-- **Shared blind spots with the lock.** Numbers written as English words (or as Chinese
-  numerals without a unit), bare years and ordinals are invisible to both. The baseline prompt asks for digits; the report counts answers with
-  spelled-out numbers so the gap is visible.
-- **Abstention is detected with a phrase list** (English and Chinese). Unusual phrasings can be
-  missed (an unanswerable question counted `answered`, a stand-in counted as a contradiction) or
-  over-matched.
+  number there is usually not flagged. A's pool also holds every digit run in the raw tool
+  messages (ids and dates included), which B's does not. The baseline's wrong-number rate is
+  therefore a lower bound; this leniency favors the baseline.
+- **Shared blind spots with the lock.** The lock does not read numbers written as words, so it
+  cannot strip an invented one. The scorer reads counts in words from two to ninety-nine, but a
+  word nothing backs is only `unchecked`, never wrong-number; other numbers in words, bare years
+  and ordinals are invisible to both. The baseline prompt asks for digits; the report counts
+  answers with spelled-out numbers, and the adjudication queue flags them.
+- **Abstention is detected with a phrase list** (English and Chinese, built from one verb
+  table). Unusual phrasings can be missed (an unanswerable question counted `answered`, a
+  stand-in counted as a contradiction) or over-matched. A request to confirm counts as declining:
+  `un-08` ("What's the status of the order?") passes on an answer that asks the user to confirm
+  what is meant.
+- **The scorer was written from one model's answers.** v2's rules were developed against
+  claude-haiku-5-5's answers; another model's phrasing can fall outside them. Adjudication is
+  where that shows, and it is one person's judgment: there is no second adjudicator and no
+  agreement figure.
+- **Sampled strata are estimates.** Under the default adjudication policy most passes are never
+  read by a person: A and C's flagged passes and the unflagged passes are sampled, 20 groups per
+  run each, and the unsampled ones keep their automatic outcome. The adjudicated rates are exact
+  only for what was judged; the false-pass rate of a sample is an interval, not a correction.
 - **Different modalities.** B shows a table and figure tiles, A only text. That is why both B
   views are reported; `B_text` against A is the text-only comparison.
+- **B's narrator never sees rows.** It receives the result's aggregates, row count, column
+  names, scope and message, not the rows, so `B_text` cannot name the entity a ranking question
+  asks for (the best supplier, the most overdue order); only `B_seen`'s table can show it.
+- **Table credit needs a locator.** `B_seen` gets credit for a figure or name in its table only
+  through the item's `cell:` or `top:` locator. The ranking items `rk-05`, `rk-06`, `rk-07` and
+  `rk-09` have none, so a table that shows the answer gets no credit there.
 - **One baseline.** One prompt, full rows, a bounded number of turns, no code execution, no row
-  truncation. Other agent designs may do better or worse; the comparison is with this common
-  pattern.
+  truncation. Its last turn is offered no tools but gets no message asking it to answer, so a
+  model that wanted another tool call writes whatever it writes then. Other agent designs may do
+  better or worse; the comparison is with this common pattern.
 - **Product settings.** B runs with product defaults except the temperature pin (narration
   normally runs at a small positive temperature) and the narration timeout, which follows
   `--timeout`. Routing asks for `response_format=json_object` (turn off with
-  `--no-route-json-mode` for endpoints without it) under the product's routing timeout, unless
+  `--no-route-json-mode` for endpoints without it; then nothing constrains the routing reply to
+  JSON, and a reply the parser cannot read falls back as a failed call) under the product's
+  routing timeout, unless
   `TWOTRACK_LLM_ROUTE_TIMEOUT_SECONDS` or `--route-timeout` sets another. The product does not
   retry a model call; the harness retries a 429, a 5xx, a timeout or a lost connection (see
   Retries), so B can get a routing opinion that a deployment would have lost to a passing
@@ -465,6 +618,17 @@ The tests run it at full strength in several modes and require: every invented n
 A and nothing else flagged; every invented number stripped by the lock in C; every wrong-scope
 answer counted as a contradiction; no unsupported number from twotrack on the mock, including
 when the mock's narrator appends an invented figure; no secret in a result file.
+
+## Changes to the system under test
+
+In a run against claude-sonnet-5-5 on 2026-11-29 (JSON mode off, since the endpoint rejects
+it), 18 of 255 routing replies put one or two sentences of prose before a valid routing object.
+The parser refused them, so B fell back to the rule arm and lexical search for those answers and
+the run was degraded. The parser was changed to read such a reply: when a reply is not JSON as a
+whole, the text from its first `{` to the end is read as one object and goes through the same
+schema gate (commit `827b92f`; ADR 0002 lists what is still refused). Both models were re-run on
+that commit. This is a change to the system under test made after seeing a result; the earlier
+runs are kept for comparison.
 
 ## Changelog
 
