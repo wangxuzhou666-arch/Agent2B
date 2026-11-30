@@ -419,6 +419,8 @@ class Adjudicated:
     judged_passes: dict[str, list[dict[str, Any]]]  # stratum -> automatic passes of groups
     # the policy calls for that hold a verdict, as adjudicated records
     movement: Counter[tuple[str, str, str]]  # (view, automatic, adjudicated) -> answers
+    unjudged_failures: Counter[str]  # view -> answers the scorer did not mark correct that
+    # hold no verdict: they keep their automatic outcome too
 
     @property
     def ignored(self) -> int:
@@ -432,6 +434,14 @@ class Adjudicated:
     def sampled(self) -> list[str]:
         """The strata the policy samples rather than judges in full."""
         return [s for s in STRATA if self.strata[s]["selection"] != ALL]
+
+    def pending_in_full(self) -> int:
+        """Answers of the strata the policy judges in full that hold no verdict yet. While
+        there are any, a failure may be among the answers that keep their automatic outcome,
+        and judging it can move a rate either way; once there are none, every answer left
+        unjudged is a pass, which a verdict can only turn into a failure."""
+        return sum(total - got for stratum, (got, total) in self.coverage.items()
+                   if stratum not in self.sampled())
 
     def unjudged_of(self, view: str) -> int:
         """The passes of one view nobody judged, over every stratum."""
@@ -482,10 +492,13 @@ def adjudicated(results: Mapping[str, Any],
     unjudged: Counter[tuple[str, str]] = Counter(
         (stratum_of_key[key], key[0]) for key, r in raw.items()
         if r["score"]["correct"] and key not in used)
+    unjudged_failures: Counter[str] = Counter(
+        key[0] for key, r in raw.items() if not r["score"]["correct"] and key not in used)
     other = sum(1 for key in used if key not in called)
     return Adjudicated(rid, lines is not None, state, records, used, stale, unknown, invalid,
                        duplicate, policy, selection.strata, coverage, other,
-                       len(raw) - len(used), unjudged, passes, judged_passes, movement)
+                       len(raw) - len(used), unjudged, passes, judged_passes, movement,
+                       unjudged_failures)
 
 
 def load(results: Mapping[str, Any], directory: Path = ADJUDICATIONS) -> Adjudicated:

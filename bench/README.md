@@ -502,15 +502,21 @@ verdict; the report names the policy.
 
 `bench.report` then shows the automatic and the adjudicated numbers side by side. The
 adjudicated numbers combine exact corrections (every verdict: the failures, B's flagged passes,
-and whatever was sampled and judged) with the passes nobody judged, which keep their automatic
-outcome; the report counts those passes per system. For a sampled stratum it gives the
+and whatever was sampled and judged) with the answers nobody judged, which keep their automatic
+outcome; the report counts the passes among them per system, and while the run is partial also
+the failures nobody has judged yet. For a sampled stratum it gives the
 false-pass rate found in the sample, with the interval the outcomes use, and does not move the
 unsampled answers. That rate describes the stratum's passes: it is an estimate with its
 interval, not a correction, and it says nothing about strata judged in full or about other runs.
-When a sample finds false passes for a system, that system's adjudicated wrong-number rate is a
-lower bound, and the report says so. A comparison uses adjudicated rates only when every run is
-complete, and says which it used. The queue schema, the format the page hands back, the verdict
-lines and the report's sections: `bench/adjudications/README.md`.
+An answer nobody has judged keeps its automatic outcome, a failure as much as a pass, so while
+the strata judged in full still hold answers without a verdict, judging one of those failures
+can lower a wrong-number rate the report shows: the report then states no bound and says how
+many answers, failures among them, are still unjudged. Once those strata are complete, every
+answer left unjudged is a pass, which a verdict can only turn into a failure; then, when a sample
+finds false passes for a system, the report says that system's adjudicated wrong-number rate is
+a lower bound (and its correct rate an upper bound). A comparison uses adjudicated rates only
+when every run is complete, and says which it used. The queue schema, the format the page hands
+back, the verdict lines and the report's sections: `bench/adjudications/README.md`.
 
 ## Budget
 

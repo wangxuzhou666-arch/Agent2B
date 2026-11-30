@@ -201,9 +201,15 @@ any number) and shows:
   seed), the groups and answers it calls for out of the stratum's size, and the answers judged;
 - the five outcomes automatic and adjudicated side by side (same intervals), with the passes
   nobody judged per system, and one sentence saying that the adjudicated rows combine exact
-  corrections with passes kept at their automatic outcome;
-- per system with passes nobody judged, what the samples found: when they found a false pass,
-  that its adjudicated wrong-number rate is a lower bound (and its correct rate an upper bound);
+  corrections with the answers nobody judged, which keep their automatic outcome (the passes,
+  and while the run is partial, the failures not judged yet: it gives their number);
+- while a stratum judged in full still holds answers without a verdict, a line saying so and
+  that no adjudicated rate is a bound: a failure nobody has judged keeps its automatic outcome,
+  and judging it can lower a wrong-number rate shown;
+- per system with passes nobody judged, what the samples found; only once every stratum judged
+  in full is complete (every answer left unjudged is then a pass, which a verdict can only turn
+  into a failure), and when the samples found a false pass, that its adjudicated wrong-number
+  rate is a lower bound (and its correct rate an upper bound);
 - a movement table (automatic to adjudicated outcome per view);
 - false passes by stratum and system: a count for a stratum judged in full, the rate in the
   sample with its interval for a sampled one, and how the sample is drawn;

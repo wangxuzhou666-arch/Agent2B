@@ -575,16 +575,34 @@ def combined_sentence(adjudication: Adjudicated) -> str:
     sampled = [IN_SAMPLE[s] for s in adjudication.sampled()]
     parts = [*full, *([f"a sample of {' and of '.join(sampled)}"] if sampled else [])]
     called = ", ".join(parts[:-1]) + f" and {parts[-1]}"
+    failures = sum(adjudication.unjudged_failures.values())
+    also = (f", and {failures} answer(s) the scorer did not mark correct that nobody has judged "
+            "yet" if failures else "")
     return ("The adjudicated rows combine exact corrections, the verdicts on the answers judged "
-            f"(the {adjudication.policy.name} policy calls for {called}), with the passes "
-            "nobody judged, which keep their automatic outcome; *Passes not judged* counts them "
-            "per system. Same outcomes and intervals as the Results table.")
+            f"(the {adjudication.policy.name} policy calls for {called}), with the answers "
+            "nobody judged, which keep their automatic outcome: the passes nobody judged "
+            f"(*Passes not judged* counts them per system){also}. Same outcomes and intervals "
+            "as the Results table.")
 
 
 def bound_lines(adjudication: Adjudicated) -> list[str]:
-    """Per system with passes nobody judged: what the samples found among its passes."""
+    """What the samples found among each system's passes, and a bound only when one holds:
+    once every stratum judged in full is complete, every answer nobody judged is a pass, which
+    a verdict can only turn into a failure, so the adjudicated wrong-number rate can only rise
+    and the correct rate only fall. Before that, a failure nobody judged keeps its automatic
+    outcome too, and judging it can move a rate the other way, so no bound is stated."""
     sampled = adjudication.sampled()
+    pending = adjudication.pending_in_full()
     lines = []
+    if pending:
+        failures = sum(adjudication.unjudged_failures.values())
+        why = (f", {failures} of them answers the scorer did not mark correct. An answer nobody "
+               "has judged keeps its automatic outcome, a failure as much as a pass, and judging "
+               "a failure can lower a wrong-number rate (or raise a correct rate) shown here: no "
+               "adjudicated rate is a bound until those strata are complete." if failures else
+               ". No adjudicated rate is stated as a bound until those strata are complete.")
+        lines.append(f"- **No bound yet.** {pending} answer(s) of the strata the policy judges "
+                     f"in full hold no verdict yet{why}")
     for view in VIEWS:
         left = adjudication.unjudged_of(view)
         if not sampled or not left:
@@ -592,21 +610,27 @@ def bound_lines(adjudication: Adjudicated) -> list[str]:
         mine = [r for s in sampled for r in adjudication.judged_passes[s] if r["view"] == view]
         wrong = [r for r in mine if not r["score"]["correct"]]
         short = _short(view)
+        failures = adjudication.unjudged_failures[view]
+        also = (f" Its {failures} answer(s) the scorer did not mark correct that nobody has "
+                "judged yet keep their automatic outcome too." if failures else "")
         if not mine:
             lines.append(f"- {short}: no sampled pass judged yet; its {left} passes nobody "
                          "judged keep their automatic outcome, and how many of them are false "
-                         "is not estimated.")
+                         f"is not estimated.{also}")
         elif wrong:
             numbers = sum(1 for r in wrong if r["score"]["outcome"] == "wrong_number")
-            lines.append(f"- **{short}: lower bound.** The samples found {len(wrong)} false "
-                         f"pass(es) among {len(mine)} judged passes ({numbers} judged "
-                         f"wrong-number), and its {left} passes nobody judged keep their "
-                         f"automatic outcome, so {short}'s adjudicated wrong-number rate is a "
-                         "lower bound (and its correct rate an upper bound).")
+            found = (f"samples found {len(wrong)} false pass(es) among {len(mine)} judged "
+                     f"passes ({numbers} judged wrong-number), and its {left} passes nobody "
+                     "judged keep their automatic outcome")
+            lines.append(f"- {short}: the {found}.{also}" if pending else
+                         f"- **{short}: lower bound.** The {found}, so {short}'s adjudicated "
+                         "wrong-number rate is a lower bound (and its correct rate an upper "
+                         "bound).")
         else:
             lines.append(f"- {short}: the samples found no false pass among {len(mine)} judged "
                          f"passes; its {left} passes nobody judged keep their automatic "
-                         "outcome, and the false-pass table gives the interval for their rate.")
+                         "outcome, and the false-pass table gives the interval for their rate."
+                         f"{also}")
     return lines
 
 

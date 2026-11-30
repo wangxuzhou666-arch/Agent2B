@@ -17,7 +17,7 @@ from bench.adjudicate import (
     table_of,
 )
 from bench.evidence import evidence_of, record_key, resolve, view_of
-from bench.report import render, render_comparison
+from bench.report import by_view, render, render_comparison
 from bench.run import RunConfig, run_benchmark
 from bench.score import score
 from bench.verdicts import (
@@ -778,7 +778,11 @@ def test_with_verdicts_the_report_shows_both_columns_and_the_movement(run, queue
     assert ("The adjudicated rows combine exact corrections, the verdicts on the answers "
             "judged (the default policy calls for every answer the scorer did not mark "
             "correct, every flagged pass of B and a sample of A and C's flagged passes and of "
-            "the unflagged passes), with the passes nobody judged") in text
+            "the unflagged passes), with the answers nobody judged, which keep their automatic "
+            "outcome: the passes nobody judged (*Passes not judged* counts them per system), "
+            f"and {sum(applied.unjudged_failures.values())} answer(s) the scorer did not mark "
+            "correct that nobody has judged yet.") in text
+    assert "- **No bound yet.**" in text and "lower bound" not in text
 
 
 SHORT = {"A": "A", "C": "C", "B_seen": "B seen", "B_text": "B text"}  # as the report names them
@@ -795,13 +799,32 @@ def per_view(items):
     return Counter(c["view"] for i in items for c in i["copies"])
 
 
-def test_a_sample_with_false_passes_makes_the_wrong_number_rate_a_lower_bound(run, queue,
-                                                                               tmp_path):
+def decision(item, outcome=None):
+    """A valid decision on ``item``: ``outcome`` where the item allows it, else its automatic
+    outcome."""
+    def pick(automatic):
+        return outcome if outcome in item["allowed_verdicts"] else automatic["outcome"]
+
+    return {"id": item["id"], "outcome": pick(item["automatic"][0])}
+
+
+def in_full(queue):
+    """The items of the strata the queue's policy judges in full."""
+    return [i for i in queue["items"] if queue["policy"]["strata"][i["stratum"]] == "all"]
+
+
+def sample_with_a_false_pass(queue):
+    """Decisions on the unflagged sample, one A/C group of it judged wrong-number."""
     sample = [i for i in queue["items"] if i["stratum"] == "unflagged"]
     wrong_item = next(i for i in sample if i["family"] == "AC")
-    decisions = [{"id": i["id"], "outcome": "wrong_number" if i is wrong_item else "correct"}
-                 for i in sample]
-    # a judged failure is not part of the estimate
+    return sample, wrong_item, [decision(i, "wrong_number" if i is wrong_item else "correct")
+                                for i in sample]
+
+
+def test_a_sample_with_false_passes_states_no_bound_while_failures_are_unjudged(run, queue,
+                                                                                tmp_path):
+    sample, wrong_item, decisions = sample_with_a_false_pass(queue)
+    # one judged failure: the others keep their automatic outcome, so nothing is a bound yet
     failure = next(i for i in queue["items"] if i["stratum"] == "failure" and not i["batch"])
     decisions.append({"id": failure["id"], "outcome": failure["allowed_verdicts"][1]})
     applied = judged(run, queue, tmp_path, decisions)
@@ -810,6 +833,16 @@ def test_a_sample_with_false_passes_makes_the_wrong_number_rate_a_lower_bound(ru
     assert all(by_key[record_key(r)]["score"]["correct"]
                for s in STRATA for r in applied.judged_passes[s])
     text = render(run, applied)
+    assert "lower bound" not in text and "upper bound" not in text
+    pending = applied.pending_in_full()
+    failures = sum(applied.unjudged_failures.values())
+    assert pending > 0 and failures > 0
+    assert (f"- **No bound yet.** {pending} answer(s) of the strata the policy judges in full "
+            f"hold no verdict yet, {failures} of them answers the scorer did not mark correct. "
+            "An answer nobody has judged keeps its automatic outcome, a failure as much as a "
+            "pass") in text
+    assert (f"and {failures} answer(s) the scorer did not mark correct that nobody has judged "
+            "yet. Same outcomes") in text
     false_pass_rows = [line for line in text.splitlines() if line.count(" | ") == 7
                        and line.split(" | ")[1] in ("in full", "sample of 20 groups, seed 2911")]
     assert false_pass_rows and all(int(line.split(" | ")[3]) > 0 for line in false_pass_rows)
@@ -826,14 +859,78 @@ def test_a_sample_with_false_passes_makes_the_wrong_number_rate_a_lower_bound(ru
             f"{passes} | {n} | {wrong} | {100 * wrong / n:.1f}% [")
         assert rows[name].endswith(f"| {passes - n} |")
         left = applied.unjudged_of(view)
-        if wrong:
-            assert (f"- **{name}: lower bound.** The samples found {wrong} false pass(es) among "
-                    f"{n} judged passes ({wrong} judged wrong-number), and its {left} passes "
-                    f"nobody judged keep their automatic outcome, so {name}'s adjudicated "
-                    "wrong-number rate is a lower bound") in text
-        else:
-            assert f"- {name}: the samples found no false pass among {n} judged passes" in text
+        found = (f"- {name}: the samples found {wrong} false pass(es) among {n} judged passes "
+                 f"({wrong} judged wrong-number), and its {left} passes nobody judged keep "
+                 "their automatic outcome." if wrong else
+                 f"- {name}: the samples found no false pass among {n} judged passes")
+        assert found in text
+        if applied.unjudged_failures[view]:
+            line = next(x for x in text.splitlines() if x.startswith(f"- {name}: the samples"))
+            assert line.endswith(f" Its {applied.unjudged_failures[view]} answer(s) the scorer "
+                                 "did not mark correct that nobody has judged yet keep their "
+                                 "automatic outcome too.")
     assert wrong_views and "Method. A stratum judged in full gives counts" in text
+
+
+def test_a_sample_with_false_passes_makes_the_rate_a_bound_once_the_full_strata_are_judged(
+        run, queue, tmp_path):
+    sample, wrong_item, decisions = sample_with_a_false_pass(queue)
+    decisions += [decision(i) for i in in_full(queue)]
+    applied = judged(run, queue, tmp_path, decisions)
+    assert applied.pending_in_full() == 0 and not applied.unjudged_failures
+    text = render(run, applied)
+    assert "No bound yet" not in text and "nobody has judged yet" not in text
+    for view, wrong in per_view([wrong_item]).items():
+        name, n = SHORT[view], per_view(sample)[view]
+        assert (f"- **{name}: lower bound.** The samples found {wrong} false pass(es) among "
+                f"{n} judged passes ({wrong} judged wrong-number), and its "
+                f"{applied.unjudged_of(view)} passes nobody judged keep their automatic "
+                f"outcome, so {name}'s adjudicated wrong-number rate is a lower bound (and its "
+                "correct rate an upper bound).") in text
+
+
+def rates(applied):
+    """Per view: (adjudicated wrong-number rate, adjudicated correct rate)."""
+    return {view: (sum(r["score"]["outcome"] == "wrong_number" for r in mine) / len(mine),
+                   sum(r["score"]["outcome"] == "correct" for r in mine) / len(mine))
+            for view, mine in by_view(applied.records).items()}
+
+
+def printed_bounds(applied, run):
+    """The views the report states a bound for, with their adjudicated rates then."""
+    text = render(run, applied)
+    named = {name: view for view, name in SHORT.items()}
+    found = re.findall(r"^- \*\*(.+?): lower bound\.\*\*", text, re.MULTILINE)
+    return {named[name]: rates(applied)[named[name]] for name in found}
+
+
+def test_no_bound_the_report_prints_is_contradicted_by_verdicts_given_later(run, queue,
+                                                                             tmp_path):
+    """The review's case: a sampled false pass judged first, then failures judged correct.
+    Every bound printed on the way must hold however the rest of the run is judged; the
+    hardest case for a wrong-number floor (and a correct ceiling) is everything left judged
+    correct."""
+    bounds = {}
+    _, _, decisions = sample_with_a_false_pass(queue)
+    steps = [decisions]
+    wrong_failures = [i for i in queue["items"] if i["stratum"] == "failure"
+                      and any(c["auto_outcome"] == "wrong_number" for c in i["copies"])]
+    assert len(wrong_failures) > 1
+    steps.append([decision(i, "correct") for i in wrong_failures[:-1]])
+    decided = {d["id"] for step in steps for d in step}
+    steps.append([decision(i) for i in in_full(queue) if i["id"] not in decided])
+    for step in steps:
+        applied = judged(run, queue, tmp_path, step)
+        for view, rate in printed_bounds(applied, run).items():
+            bounds.setdefault(view, rate)
+    assert bounds  # the last step completes the strata judged in full: a bound is printed
+    everything = export([("run.json", run)], policy=EVERYTHING, verdicts=tmp_path, now=NOW)
+    rest = [decision(i, "correct") for i in everything["items"] if not i["done"]]
+    import_verdicts(submission(everything, rest), everything, tmp_path)
+    final = adjudicated(run, lines_of(tmp_path, queue))
+    assert final.state == "complete" and not final.unjudged and not final.unjudged_failures
+    for view, (wrong, correct) in bounds.items():
+        assert rates(final)[view][0] >= wrong and rates(final)[view][1] <= correct
 
 
 def test_a_sample_without_false_passes_gives_an_interval_and_no_bound(run, queue, tmp_path):
