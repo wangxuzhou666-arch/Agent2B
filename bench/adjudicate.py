@@ -37,6 +37,7 @@ from .verdicts import (
     ADJUDICATIONS,
     ALL,
     ASK_BACK_KINDS,
+    ASK_BACK_OUTCOMES,
     DEFAULT_POLICY,
     EVERYTHING,
     FAMILY_LABELS,
@@ -88,7 +89,9 @@ VIEW_LEGEND = {
 DECISION_LEGEND = {
     "single": "one decision on one answer",
     "group": "one decision on an item covering several identical answers",
-    "batch": "one decision confirming every item of a batch not decided on its own",
+    "batch": "one decision confirming every item of a batch not decided on its own as "
+             "abstained (an ask-back states no figure); any other verdict is given item by "
+             "item",
 }
 ASK_BACK_LABELS = {
     "confirm": "B offered one report back to run with one click",
@@ -105,7 +108,7 @@ VERDICT_FORMAT = {
         {"id": "<a B item id>", "outcome_seen": "<outcome for B_seen>",
          "outcome_text": "<outcome for B_text>", "note": "only to judge the two views apart"},
     ],
-    "batches": [{"batch": "<batch id>", "outcome": "<outcome>", "note": "confirm all"}],
+    "batches": [{"batch": "<batch id>", "outcome": "abstained", "note": "confirm all"}],
     "rules": "Every key optional except schema, queue_id, adjudicator, date. An item with "
              "two_decisions true takes outcome_seen and outcome_text, never outcome. An item "
              "decided in 'verdicts' is left out of its batch. Leave out what is not decided yet.",
@@ -463,7 +466,7 @@ def export(named: Sequence[tuple[str, Mapping[str, Any]]], *,
         batches.append({"id": f"ask-back/{kind}", "kind": kind, "label": ASK_BACK_LABELS[kind],
                         "items": [i["id"] for i in listed],
                         "answers": sum(len(i["copies"]) for i in listed),
-                        "auto_outcome": "abstained", "allowed_verdicts": allowed_outcomes(True),
+                        "auto_outcome": "abstained", "allowed_verdicts": list(ASK_BACK_OUTCOMES),
                         "done": all(i["done"] for i in listed)})
     queue_id = digest([QUEUE_SCHEMA, [r["run_id"] for r in runs], policy.as_json(),
                        [i["id"] for i in out_items]])

@@ -225,6 +225,10 @@ def test_router_ask_backs_are_offered_as_batches(run, queue):
             seen = by_key[("B_seen", item["item_id"], item["copies"][0]["repeat"])]
             assert seen["detail"]["decision"]["kind"] == "clarify"
             assert item["automatic"][0]["abstention_kind"] == batch["kind"]
+            assert not item["two_decisions"] and not any(
+                a["table_credit"] or any(n.get("claim", True) for n in a["numbers"])
+                for a in item["automatic"])
+        assert batch["allowed_verdicts"] == ["abstained"]
     assert queue["counts"]["decisions"] == (len(queue["items"]) - sum(
         len(b["items"]) for b in queue["batches"]) + len(queue["batches"]))
 
@@ -236,6 +240,22 @@ def test_an_ask_back_with_an_answer_not_abstained_is_not_batched(run):
     for record in edited["records"]:
         if record_key(record) == text:
             record["score"]["outcome"] = "incomplete"
+    again = next(g for g in select(edited).groups if any(c.key == text for c in g.copies))
+    assert again.ask_back is None
+
+
+@pytest.mark.parametrize("change", [
+    lambda score: score["numbers"].append({"text": "12", "value": 12.0, "source": "text",
+                                           "role": "supported", "claim": True}),
+    lambda score: score.update(table_credit=True),
+])
+def test_an_ask_back_that_states_a_figure_is_decided_on_its_own(run, change):
+    group = next(g for g in select(run).groups if g.ask_back)
+    text = next(c.key for c in group.copies if c.record["view"] == "B_text")
+    edited = copy.deepcopy(run)
+    for record in edited["records"]:
+        if record_key(record) == text:
+            change(record["score"])
     again = next(g for g in select(edited).groups if any(c.key == text for c in g.copies))
     assert again.ask_back is None
 
@@ -598,6 +618,11 @@ def test_the_same_run_twice_is_refused(run):
      "unknown batch"),
     (lambda s, q: s["batches"].append({"batch": q["batches"][0]["id"], "outcome": "answered"}),
      "is not one of"),
+    # an ask-back states no figure: a batch cannot call them correct, wrong or incomplete
+    (lambda s, q: s["batches"].append({"batch": q["batches"][0]["id"], "outcome": "correct"}),
+     "is not one of abstained"),
+    (lambda s, q: s["batches"].append({"batch": q["batches"][0]["id"],
+                                       "outcome": "wrong_number"}), "is not one of abstained"),
 ])
 def test_a_bad_submission_is_refused_and_writes_nothing(queue, tmp_path, change, problem):
     sent = submission(queue)

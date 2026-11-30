@@ -494,7 +494,7 @@ class, and the benchmark's main metric is the wrong-number rate: B's count must 
 sample contains the smaller one, with the same seed.
 
 `bench.adjudicate export` writes the queue (one item per group, B's router ask-backs also as
-batches); a click-through page shows it and hands the decisions back, and `bench.adjudicate
+batches, which can only confirm them as abstained); a click-through page shows it and hands the decisions back, and `bench.adjudicate
 import` writes them to `bench/adjudications/<run id>.jsonl`, one line per answer, keyed by the
 hash of what that view presented and carrying the policy it was exported under and its stratum.
 A run is completely adjudicated when every answer of every group its policy calls for has a

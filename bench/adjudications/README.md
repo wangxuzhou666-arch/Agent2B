@@ -78,8 +78,11 @@ smaller one; the other stratum's size and the other runs of the export do not ch
 answer of a drawn group is judged.
 
 B's router ask-backs (every answer `abstained`, `abstention_kind` confirm, scope or
-which_report; all in the `failure` stratum) are also offered as **batches**, one per kind across
-the runs of the queue, when a kind has two or more items.
+which_report, no figure stated and no table credit; all in the `failure` stratum) are also
+offered as **batches**, one per kind across the runs of the queue, when a kind has two or more
+items. An ask-back states no figure, so it cannot be correct (every expected figure shown),
+wrong-number or incomplete: a batch decision can only confirm its items as `abstained`. An item
+that deserves another verdict is decided on its own, which leaves it out of the batch.
 
 ## Queue (`bench-adjudication-queue/3`)
 
@@ -100,7 +103,7 @@ counts   {runs: {<run id>: {AC | B: {answers: {<reason>: n}, items, decisions: {
           n}, batched_items, pending_items}}}, items, batches, answers,
           decisions (items outside batches + batches), pending_decisions}
 batches[] {id ("ask-back/<kind>"), kind, label, items [item ids], answers, auto_outcome,
-          allowed_verdicts, done}
+          allowed_verdicts (["abstained"]: the one outcome a batch can give), done}
 items[]  (ordered by run, then stratum as listed above, then A/C before B, then question)
   id            "<run id>/<question id>/<AC | B>/<16 hex>"
   run_id, family, views (the views it covers), item_id, category, lang, answerable, tags

@@ -23,7 +23,9 @@ applied to a result file.
   first ``size``: a larger sample contains the smaller one, and neither another stratum's size
   nor another run changes it.
 * **Batches.** B's router ask-backs (abstained, ``abstention_kind`` confirm, scope or
-  which_report) are templated texts; the groups of one kind in a run are offered as one batch.
+  which_report, no figure stated) are templated texts; the groups of one kind, across every
+  run of the queue, are offered as one batch. An ask-back states no figure, so a batch can
+  only confirm them as abstained (``ASK_BACK_OUTCOMES``); another verdict is given item by item.
 * **Verdict lines**: one per (view, question, repeat), keyed by run id, view, question, repeat
   and the hash of exactly what that view presented, so a verdict cannot attach to another
   answer: a line whose hash no longer matches the file is ignored (and counted). Each line also
@@ -84,6 +86,9 @@ REASONS = {
     "unflagged": "an unflagged pass in a group of unflagged passes",
 }
 ASK_BACK_KINDS = ("confirm", "scope", "which_report")
+# What a batch of ask-backs can be judged: an answer that states no figure cannot show every
+# expected figure (correct), a number nothing backs (wrong_number) or some figures (incomplete).
+ASK_BACK_OUTCOMES = ("abstained",)
 
 # The strata, in the order a group is put in the first that applies.
 STRATA = {
@@ -336,8 +341,11 @@ def select(results: Mapping[str, Any], policy: Policy = DEFAULT_POLICY) -> Selec
 
 
 def _ask_back(group: Group) -> str | None:
-    """The kind of router ask-back every answer of a B group is, if they all are one."""
-    if not all(c.outcome == "abstained" for c in group.copies):
+    """The kind of router ask-back every answer of a B group is, if they all are one and none
+    states a figure or has table credit (such an answer is decided on its own)."""
+    if not all(c.outcome == "abstained" and not c.record["score"].get("table_credit")
+               and not any(n.get("claim", True) for n in c.record["score"]["numbers"])
+               for c in group.copies):
         return None
     kinds = {abstention_kind(c.record) for c in group.copies if c.record["view"] == "B_seen"}
     return kinds.pop() if len(kinds) == 1 and kinds <= set(ASK_BACK_KINDS) else None
