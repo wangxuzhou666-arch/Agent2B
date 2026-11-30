@@ -10,8 +10,10 @@ are flagged above the tables.
 
 When the run has a verdict file (``bench/adjudications/<run id>.jsonl``, written by
 ``bench.adjudicate``), the report adds the adjudicated numbers beside the automatic ones:
-coverage, outcomes, movement, the false-pass estimate from the sample, and the differences
-against A. A comparison uses adjudicated rates only when every run's adjudication is complete.
+the policy and how much of each stratum was judged, the outcomes with the passes nobody judged,
+movement, the false passes found per stratum (an estimate with its interval where the stratum
+was sampled), and the differences against A. A comparison uses adjudicated rates only when
+every run's adjudication is complete.
 
 The rates are always counted from the records (``summary_of``), so a file renders with the
 outcome columns of this version whichever version wrote its summary; the header names the
@@ -39,7 +41,15 @@ from .score import (
     summarize,
     wilson,
 )
-from .verdicts import ADJUDICATIONS, COVERAGE_REASONS, Adjudicated, load, run_id
+from .verdicts import (
+    ADJUDICATIONS,
+    ALL,
+    STRATA,
+    STRATUM_LABELS,
+    Adjudicated,
+    load,
+    run_id,
+)
 
 Records = Mapping[str, Sequence[Mapping[str, Any]]]  # view -> that view's records
 
@@ -474,9 +484,12 @@ def failed_question_lines(records: Sequence[Mapping[str, Any]]) -> list[str]:
 
 
 ADJUDICATED_RATES = OUTCOME_RATES
-COVERAGE_WORDS = {"failure": "answers the scorer did not mark correct",
-                  "flagged": "flagged passes", "sample": "sampled passes",
-                  "companion": "companion passes"}
+# What the policy calls for, stratum by stratum, in the sentence under the adjudicated table:
+# a stratum judged in full, and one sampled.
+IN_FULL = {"failure": "every answer the scorer did not mark correct",
+           "flagged_b": "every flagged pass of B", "flagged_ac": "every flagged pass of A and C",
+           "unflagged": "every unflagged pass"}
+IN_SAMPLE = {"flagged_ac": "A and C's flagged passes", "unflagged": "the unflagged passes"}
 
 
 def adjudication_state(adjudication: Adjudicated | None) -> str:
@@ -485,6 +498,14 @@ def adjudication_state(adjudication: Adjudicated | None) -> str:
         return "none"
     done, queued = adjudication.queued()
     return "complete" if adjudication.state == "complete" else f"partial ({done} of {queued})"
+
+
+def adjudication_header(adjudication: Adjudicated | None) -> str:
+    """The state, and once a verdict applies, the policy it is measured against."""
+    state = adjudication_state(adjudication)
+    if adjudication is None or state == "none":
+        return state
+    return f"{state} under the {adjudication.policy.name} policy"
 
 
 def ignored_warning(adjudication: Adjudicated) -> list[str]:
@@ -499,26 +520,42 @@ def ignored_warning(adjudication: Adjudicated) -> list[str]:
             + "; ".join(f"{n} {why}" for n, why in parts if n) + ".", ""]
 
 
-def coverage_line(adjudication: Adjudicated, n: int) -> str:
-    parts = []
-    for reason in COVERAGE_REASONS:
-        got, total = adjudication.coverage[reason]
-        if total or got:
-            parts.append(f"{got} of {total} {COVERAGE_WORDS[reason]}")
-    other = (f"; {adjudication.other} more outside the current queue" if adjudication.other
-             else "")
-    pool = sum(adjudication.pool.values())
-    return (f"Judged by hand: {', '.join(parts)}{other}. {adjudication.left} of {n} answers "
-            f"keep their automatic outcome in the adjudicated rows, {pool} of them unflagged "
-            "passes outside the queue, which the sample stands for. Companion passes are "
-            "unflagged passes judged by the decision on a failure or flagged pass they are "
-            "grouped with (the same answer, or the other B view of it).")
+def _selection(adjudication: Adjudicated, stratum: str) -> str:
+    entry = adjudication.strata[stratum]
+    if entry["selection"] == ALL:
+        return "in full"
+    return f"sample of {entry['sample_size']} groups, seed {adjudication.policy.seed}"
 
 
-def side_by_side(records: Records, judged: Records) -> list[str]:
+def policy_lines(adjudication: Adjudicated) -> list[str]:
+    """The policy, stratum by stratum: how it is judged, its size, how much is judged."""
+    policy = adjudication.policy
+    lines = [f"Policy: **{policy.name}** (seed {policy.seed}). The run is completely "
+             "adjudicated when every answer of every group the policy calls for holds a "
+             "verdict: every group of a stratum judged in full, and the drawn groups of a "
+             "sampled one.", "",
+             "| Stratum | Judged | Groups called for | Answers called for | Answers judged |",
+             "|---|---|---:|---:|---:|"]
+    for stratum in STRATA:
+        entry = adjudication.strata[stratum]
+        got, total = adjudication.coverage[stratum]
+        lines.append(f"| {STRATUM_LABELS[stratum]} | {_selection(adjudication, stratum)} | "
+                     f"{entry['drawn']} of {entry['groups']} | {entry['drawn_answers']} of "
+                     f"{entry['answers']} | {got} of {total} |")
+    lines += ["", "A group is one decision on identical answers; a group in a stratum judged in "
+              "full also judges the unflagged passes grouped with its failure or flagged pass "
+              "(companions)."]
+    if adjudication.other:
+        lines[-1] += (f" {adjudication.other} more answer(s) hold a verdict outside the groups "
+                      "the policy calls for: they take their verdict in the adjudicated rows, "
+                      "and no estimate reads them.")
+    return lines
+
+
+def side_by_side(records: Records, judged: Records, unjudged: Mapping[str, int]) -> list[str]:
     outcomes = " | ".join(f"{label} [95% CI]" for _, label in ADJUDICATED_RATES)
-    lines = [f"| System | Scoring | n | {outcomes} |",
-             "|---|---|---:|" + "---:|" * len(ADJUDICATED_RATES)]
+    lines = [f"| System | Scoring | n | {outcomes} | Passes not judged |",
+             "|---|---|---:|" + "---:|" * (len(ADJUDICATED_RATES) + 1)]
     for view in VIEWS:
         if not records.get(view):
             continue
@@ -526,8 +563,50 @@ def side_by_side(records: Records, judged: Records) -> list[str]:
             n = len(mine)
             cells = " | ".join(_pct_ci(sum(1 for r in mine if r["score"]["outcome"] == rate), n,
                                        mine, rate) for rate, _ in ADJUDICATED_RATES)
+            left = unjudged.get(view, 0) if how == "adjudicated" else ""
             lines.append(f"| {VIEW_LABELS[view] if how == 'automatic' else ''} | {how} | {n} | "
-                         f"{cells} |")
+                         f"{cells} | {left} |")
+    return lines
+
+
+def combined_sentence(adjudication: Adjudicated) -> str:
+    """What the adjudicated rows are, in one sentence."""
+    full = [IN_FULL[s] for s in STRATA if s not in adjudication.sampled()]
+    sampled = [IN_SAMPLE[s] for s in adjudication.sampled()]
+    parts = [*full, *([f"a sample of {' and of '.join(sampled)}"] if sampled else [])]
+    called = ", ".join(parts[:-1]) + f" and {parts[-1]}"
+    return ("The adjudicated rows combine exact corrections, the verdicts on the answers judged "
+            f"(the {adjudication.policy.name} policy calls for {called}), with the passes "
+            "nobody judged, which keep their automatic outcome; *Passes not judged* counts them "
+            "per system. Same outcomes and intervals as the Results table.")
+
+
+def bound_lines(adjudication: Adjudicated) -> list[str]:
+    """Per system with passes nobody judged: what the samples found among its passes."""
+    sampled = adjudication.sampled()
+    lines = []
+    for view in VIEWS:
+        left = adjudication.unjudged_of(view)
+        if not sampled or not left:
+            continue
+        mine = [r for s in sampled for r in adjudication.judged_passes[s] if r["view"] == view]
+        wrong = [r for r in mine if not r["score"]["correct"]]
+        short = _short(view)
+        if not mine:
+            lines.append(f"- {short}: no sampled pass judged yet; its {left} passes nobody "
+                         "judged keep their automatic outcome, and how many of them are false "
+                         "is not estimated.")
+        elif wrong:
+            numbers = sum(1 for r in wrong if r["score"]["outcome"] == "wrong_number")
+            lines.append(f"- **{short}: lower bound.** The samples found {len(wrong)} false "
+                         f"pass(es) among {len(mine)} judged passes ({numbers} judged "
+                         f"wrong-number), and its {left} passes nobody judged keep their "
+                         f"automatic outcome, so {short}'s adjudicated wrong-number rate is a "
+                         "lower bound (and its correct rate an upper bound).")
+        else:
+            lines.append(f"- {short}: the samples found no false pass among {len(mine)} judged "
+                         f"passes; its {left} passes nobody judged keep their automatic "
+                         "outcome, and the false-pass table gives the interval for their rate.")
     return lines
 
 
@@ -543,33 +622,50 @@ def movement_lines(adjudication: Adjudicated) -> list[str]:
 
 
 def false_pass_lines(adjudication: Adjudicated) -> list[str]:
-    """The share of sampled passes judged not correct, per view and over all views."""
-    sample = by_view(adjudication.sample)
-    if not adjudication.sample:
-        return ["No sampled pass has been judged yet, so the false-pass rate of the passes "
-                "outside the queue is not estimated."]
-    lines = ["| System | Sampled passes judged | Judged not correct | False-pass rate [95% CI] "
-             "| Unflagged passes outside the queue |", "|---|---:|---:|---:|---:|"]
-    rows = [(view, sample[view], adjudication.pool[view]) for view in VIEWS if view in sample]
-    rows.append(("all", adjudication.sample, sum(adjudication.pool.values())))
-    for view, mine, pool in rows:
-        wrong = sum(1 for r in mine if not r["score"]["correct"])
-        interval = rate_interval(mine, "correct")
-        cell = "—" if interval is None else (
-            f"{100 * wrong / len(mine):.1f}% [{100 * (1 - interval[1]):.0f}–"
-            f"{100 * (1 - interval[0]):.0f}]")
-        label = "**all views**" if view == "all" else _short(view)
-        lines.append(f"| {label} | {len(mine)} | {wrong} | {cell} | {pool} |")
-    return lines
+    """Per stratum of passes and system: the passes judged and the share judged not correct;
+    an estimate with its interval for a sampled stratum, a count for one judged in full."""
+    rows = []
+    for stratum in STRATA:
+        if stratum == "failure":
+            continue
+        judged = by_view(adjudication.judged_passes[stratum])
+        sampled = stratum in adjudication.sampled()
+        for view in VIEWS:
+            passes = adjudication.passes[(stratum, view)]
+            mine = judged.get(view, [])
+            if not passes:
+                continue
+            wrong = sum(1 for r in mine if not r["score"]["correct"])
+            cell = "—"
+            if mine and sampled:
+                interval = rate_interval(mine, "correct")
+                cell = (f"{100 * wrong / len(mine):.1f}% [{100 * (1 - interval[1]):.0f}–"
+                        f"{100 * (1 - interval[0]):.0f}]") if interval else "—"
+            elif mine:
+                cell = f"{100 * wrong / len(mine):.1f}% (a count, not an estimate)"
+            rows.append(f"| {STRATUM_LABELS[stratum]} | {_selection(adjudication, stratum)} | "
+                        f"{_short(view)} | {passes} | {len(mine)} | {wrong} | {cell} | "
+                        f"{adjudication.unjudged[(stratum, view)]} |")
+    if not any(adjudication.judged_passes[s] for s in STRATA if s != "failure"):
+        return ["No pass of the groups the policy calls for has been judged yet, so no "
+                "false-pass rate is measured."]
+    return ["| Stratum | Judged | System | Passes | Passes judged | Judged not correct | "
+            "False-pass rate [95% CI] | Passes not judged |",
+            "|---|---|---|---:|---:|---:|---:|---:|", *rows]
 
 
 FALSE_PASS_NOTE = (
-    "The sample is drawn at random (seeded) from the groups of identical answers whose every "
-    "answer is an unflagged pass and that hold no queued answer; every answer of a drawn group "
-    "counts. The false-pass rate is the share of those answers the adjudicator judged not "
-    "correct, with the same interval as the outcomes (the question as the unit). It estimates "
-    "the rate among the unflagged passes outside the queue, which keep their automatic outcome "
-    "in the adjudicated rows.")
+    "Method. A stratum judged in full gives counts, not estimates, and every verdict in it is "
+    "in the adjudicated rows. A sampled stratum is a simple random sample of groups (the "
+    "decision on identical answers is the unit): per run, the stratum's group ids are sorted, "
+    "shuffled with a generator seeded by the seed, the run id and the stratum, and the first N "
+    "drawn, so a larger N contains the smaller. Every answer of a drawn group is judged. Its "
+    "false-pass rate is the share of the judged passes the adjudicator judged not correct, with "
+    "the interval the outcomes use (the question as the unit: Wilson when each question has "
+    "one answer, else a bootstrap over questions), without a finite-population correction, so "
+    "it is wider than needed when the sample is a large share of the stratum. The rate "
+    "describes the stratum's passes and is not applied to them: unsampled answers keep their "
+    "automatic outcome in the adjudicated rows.")
 
 
 def adjudication_lines(results: Mapping[str, Any], adjudication: Adjudicated | None,
@@ -583,15 +679,15 @@ def adjudication_lines(results: Mapping[str, Any], adjudication: Adjudicated | N
         return [*warning, f"The verdict file for run `{rid}` holds no verdict that applies: "
                 "every number in this report is the automatic scorer's."]
     judged = by_view(adjudication.records)
-    lines = [*warning, coverage_line(adjudication, len(results["records"])), "",
-             *side_by_side(records, judged), "",
-             "Adjudicated rows: the adjudicator's outcome where a verdict holds, the automatic "
-             "one elsewhere; same outcomes and intervals as the Results table.", "",
+    unjudged = {view: adjudication.unjudged_of(view) for view in VIEWS}
+    bounds = bound_lines(adjudication)
+    lines = [*warning, *policy_lines(adjudication), "",
+             *side_by_side(records, judged, unjudged), "",
+             combined_sentence(adjudication),
+             *(["", *bounds] if bounds else []), "",
              "### Movement (adjudicated answers)", "", *movement_lines(adjudication), "",
-             "### False passes among the passes outside the queue", "",
-             *false_pass_lines(adjudication)]
-    if adjudication.sample:
-        lines += ["", FALSE_PASS_NOTE]
+             "### False passes by stratum", "", *false_pass_lines(adjudication), "",
+             FALSE_PASS_NOTE]
     compared = differences(judged)
     if compared:
         lines += ["", "### Differences against A, adjudicated", "", *compared, "",
@@ -632,7 +728,7 @@ def render(results: Mapping[str, Any], adjudication: Adjudicated | None = None) 
         f"`{git.get('commit', 'unknown')[:12]}`"
         f"{' (uncommitted changes)' if git.get('dirty') else ''}",
         *rescore_lines(meta),
-        f"- Adjudication: {adjudication_state(adjudication)} (run id `{run_id(meta)}`)",
+        f"- Adjudication: {adjudication_header(adjudication)} (run id `{run_id(meta)}`)",
         "",
         "## Results",
         "",
@@ -809,7 +905,7 @@ def runs_table(runs: Sequence[Run]) -> list[str]:
             f"`{meta['question_set']['digest']}` | "
             f"{_questions_run(run)} | "
             f"{meta['repeats']} | {_retries(meta)} | {degraded} | "
-            f"{adjudication_state(run.adjudication)} |")
+            f"{adjudication_header(run.adjudication)} |")
     return lines
 
 
@@ -866,8 +962,14 @@ def scoring_line(runs: Sequence[Run], labels: Sequence[str]) -> tuple[bool, str]
     complete), and the sentence that says which they use."""
     states = [adjudication_state(run.adjudication) for run in runs]
     if all(state == "complete" for state in states):
+        policies: dict[str, list[int]] = {}
+        for i, run in enumerate(runs, 1):
+            policies.setdefault(run.adjudication.policy.name, []).append(i)
+        named = "; ".join(f"{name} in {_runs_text(numbers, labels)}"
+                          for name, numbers in policies.items())
         return True, ("Rates and differences are **adjudicated**: every run's adjudication is "
-                      "complete.")
+                      f"complete (policy: {named}). Passes nobody judged keep their automatic "
+                      "outcome; each run's report counts them and says what its samples found.")
     groups: dict[str, list[int]] = {}
     for i, state in enumerate(states, 1):
         groups.setdefault(state.split(" ")[0], []).append(i)

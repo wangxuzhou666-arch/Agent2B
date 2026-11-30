@@ -13,8 +13,11 @@ verdicts still apply.
 ```bash
 # the queue for one run, or several (each run is grouped and sampled on its own)
 uv run python -m bench.adjudicate export bench/results/<file>.json [more.json] --out <queue.json>
-#   --sample N   unflagged pass groups drawn per run (default 40); --seed S (default 2911)
-#   --dir DIR    verdict directory read to mark items already decided (default this one)
+#   --flagged-ac N|all  groups of A and C's flagged passes drawn per run (default 20)
+#   --unflagged N|all   groups of unflagged passes drawn per run, both families (default 20)
+#   --all               every stratum in full: every answer of every run
+#   --seed S            seed of the samples (default 2911)
+#   --dir DIR           verdict directory read to mark items already decided (default this one)
 
 # the decisions the click-through page handed back
 uv run python -m bench.adjudicate import <verdicts.json> --queue <queue.json>
@@ -32,44 +35,73 @@ the system fell back), dry runs and runs whose evidence was replayed are exporte
 `dry_run` and `evidence`, and on each answer whose own call failed `call_failed` (also a flag).
 The report of a degraded or dry run carries its banner whatever the verdicts say.
 
-## What is queued, and how one decision covers several answers
+## What is queued: strata and the policy
 
-- **failure**: every answer the automatic scorer did not mark correct.
-- **flagged**: every pass with a risk flag: `lock_changed` (the lock removed numbers from C's
+A **group** is the answers of one run, one question and one family whose presented answer,
+evidence and automatic score are identical: A and C (C is A's text after the lock, so they
+group when the lock changed nothing), repeats with the same answer, and both B views of one
+answer (`B_seen`: narration, figure tiles and table; `B_text`: the narration). Each group is one
+decision, one **item** of the queue.
+
+Each answer has a **reason**:
+
+- **failure**: the automatic scorer did not mark it correct.
+- **flagged**: a pass with a risk flag: `lock_changed` (the lock removed numbers from C's
   text or B's narration), `words` (a number written in words that is not an echo), `zero` (on
   an answerable question, the text states a zero or a negated count: no, none, zero, 没有, 零;
   a zero figure tile alone does not count), `hedge` (abstention language in an answer that
   states a figure), `table_credit` (an expected figure or name found only in B's table),
   `derived` (a supported number that no output states: derived by the scorer's pool or by
   arithmetic the answer writes out), `turn_limit` (the baseline ran out of turns).
-- **companion**: an unflagged pass in the same group as a failure or flagged pass.
-- **sample**: the groups whose every answer is an unflagged pass and that hold no queued answer
-  are shuffled with a seeded generator (seed and run id); the first N are drawn. A larger N
-  contains the smaller one. The report's false-pass estimate reads these answers only.
+- **companion**: an unflagged pass in the same group as a failure or flagged pass; the
+  group's decision judges it too.
+- **unflagged**: an unflagged pass in a group of unflagged passes.
 
-A **group** is the answers of one run, one question and one family whose presented answer,
-evidence and automatic score are identical: A and C (C is A's text after the lock, so they
-group when the lock changed nothing), repeats with the same answer, and both B views of one
-answer (`B_seen`: narration, figure tiles and table; `B_text`: the narration). Each group is one
-**item**. B's router ask-backs (every answer `abstained`, `abstention_kind` confirm, scope or
-which_report) are also offered as **batches**, one per kind across the runs of the queue, when
-a kind has two or more items.
+Each group is in exactly one **stratum**, the first that applies:
 
-## Queue (`bench-adjudication-queue/1`)
+| Stratum | Groups | Default policy |
+|---|---|---|
+| `failure` | with an answer the scorer did not mark correct | all |
+| `flagged_b` | B groups of passes, one of them flagged | all |
+| `flagged_ac` | A and C groups of passes, one of them flagged | 20 groups per run, seeded |
+| `unflagged` | every answer an unflagged pass, both families together | 20 groups per run, seeded |
+
+The **policy** sets the two sampled sizes (a number of groups, or `all`) and the seed; failures
+and B's flagged passes are judged in full under every policy. B's flagged passes are judged in
+full because an audit found real false statements in that class and the benchmark's main
+metric is the wrong-number rate. `--all` judges every stratum in full, so anyone can adjudicate
+every answer of a run.
+
+A **sample**, per run and per sampled stratum: the stratum's group ids are sorted, shuffled with
+`random.Random("<seed>/<run id>/<stratum>")`, and the first N are drawn. A larger N contains the
+smaller one; the other stratum's size and the other runs of the export do not change it. Every
+answer of a drawn group is judged.
+
+B's router ask-backs (every answer `abstained`, `abstention_kind` confirm, scope or
+which_report; all in the `failure` stratum) are also offered as **batches**, one per kind across
+the runs of the queue, when a kind has two or more items.
+
+## Queue (`bench-adjudication-queue/2`)
 
 ```text
-schema, queue_id (depends on the runs, the sample and the items, not on the time),
+schema, queue_id (depends on the runs, the policy and the items, not on the time),
 created_at, scorer_version, question_set_digest,
-sample {size, seed, unit}, legend {outcomes, views, families, flags, reasons, decisions},
+policy   {name (default | all | custom), seed, strata {failure | flagged_b | flagged_ac |
+          unflagged: "all" | N}, labels {<stratum>: text}, unit, method}
+legend   {outcomes, views, families, flags, reasons, strata (<stratum>: which groups),
+          decisions}
 verdict_format (the input format below, as an example),
 runs[]   {run_id, file, provider, model, started_at, scorer_version, evidence (recorded |
-          replayed), degraded, failed_calls, dry_run, answers, sample_seed, sample_size}
-counts   {runs: {<run id>: {AC | B: {answers: {<reason>: n}, items, decisions: {failure |
-          flagged | sample: n}, batched_items, pending_items}}}, items, batches, answers,
+          replayed), degraded, failed_calls, dry_run, answers,
+          strata {<stratum>: {selection (all | sample), sample_size (N, null when all),
+                  groups, answers (the stratum's size in this run), drawn, drawn_answers
+                  (what the policy calls for)}}}
+counts   {runs: {<run id>: {AC | B: {answers: {<reason>: n}, items, decisions: {<stratum>:
+          n}, batched_items, pending_items}}}, items, batches, answers,
           decisions (items outside batches + batches), pending_decisions}
 batches[] {id ("ask-back/<kind>"), kind, label, items [item ids], answers, auto_outcome,
           allowed_verdicts, done}
-items[]  (ordered by run, then failure, flagged, sample, then A/C before B, then question)
+items[]  (ordered by run, then stratum as listed above, then A/C before B, then question)
   id            "<run id>/<question id>/<AC | B>/<16 hex>"
   run_id, family, views (the views it covers), item_id, category, lang, answerable, tags
   question      the question as asked
@@ -93,7 +125,9 @@ items[]  (ordered by run, then failure, flagged, sample, then A/C before B, then
                 clarify_options, scope_guard}, tool, data_scope, figures, row_count,
                 rows_shown, answer_source, narrative_stripped, result_ran}
   flags         every flag any of its answers carries
-  reasons, primary (failure > flagged > sample: what the decision is counted under)
+  reasons       the reasons its answers have
+  stratum, selection   the group's stratum, and whether the policy judges it in full (all)
+                or this item was drawn in its sample (sample)
   copies[]      {view, repeat, answer_hash, auto_outcome, reason, flags, call_failed}: the
                 answers one decision on this item sets
   allowed_verdicts   answerable: correct, wrong_number, abstained, incomplete;
@@ -131,7 +165,7 @@ sets the items of the batch that this submission does not decide on its own, and
 a verdict already in the file. Unknown keys, unknown ids or batches, an item or batch decided
 twice, and a missing or malformed adjudicator or date are errors; nothing is written then.
 
-## Verdict lines (`bench-verdict/1`)
+## Verdict lines (`bench-verdict/2`)
 
 One JSON object per line, sorted by view, question and repeat:
 
@@ -144,7 +178,12 @@ decision      single (one answer) | group (one decision on several identical ans
 covered       how many answers that decision set
 auto_outcome, reason, flags, call_failed             the answer as the queue had it
 queue_id, queue_item, batch                          where the decision was made
-scorer_version, evidence, run_degraded, dry_run, sample_seed, sample_size
+scorer_version, evidence, run_degraded, dry_run
+stratum, selection                                   the group's stratum; all | sample
+sample_size, stratum_size, sample_seed               the stratum's sample size (null when all),
+                                                     its size in groups in that run, the seed
+policy        {name, seed, strata {<stratum>: "all" | N}}: the policy the queue was exported
+              under, so the report can rebuild the selection
 ```
 
 Importing again what is already there changes nothing. A different outcome or note for an
@@ -154,12 +193,25 @@ file does not hold, and a line whose outcome no answer to that question can have
 
 ## In the report
 
-With a verdict file: a coverage line (failures, flagged, sampled and companion answers judged,
-out of how many; how many answers keep their automatic outcome), the five outcomes automatic and
-adjudicated side by side (same intervals), a movement table (automatic to adjudicated outcome
-per view), the false-pass estimate from the sampled answers with its interval, and the
-differences against A on the adjudicated outcomes. Unjudged answers keep their automatic outcome
-in the adjudicated rows. Without one, one line says so. The header line `Adjudication:` reads
-none, partial (judged of queued answers) or complete. A comparison of several runs has an
-Adjudication column and uses adjudicated rates only when every run is complete, and says which
-it used.
+With a verdict file the report rebuilds the selection under the widest policy the lines were
+exported under (the seed most lines carry; per sampled stratum the largest size, `all` beating
+any number) and shows:
+
+- the policy, and per stratum how it is judged (in full, or a sample of N groups with the
+  seed), the groups and answers it calls for out of the stratum's size, and the answers judged;
+- the five outcomes automatic and adjudicated side by side (same intervals), with the passes
+  nobody judged per system, and one sentence saying that the adjudicated rows combine exact
+  corrections with passes kept at their automatic outcome;
+- per system with passes nobody judged, what the samples found: when they found a false pass,
+  that its adjudicated wrong-number rate is a lower bound (and its correct rate an upper bound);
+- a movement table (automatic to adjudicated outcome per view);
+- false passes by stratum and system: a count for a stratum judged in full, the rate in the
+  sample with its interval for a sampled one, and how the sample is drawn;
+- the differences against A on the adjudicated outcomes.
+
+A sampled stratum's rate is not applied to its unsampled answers: they keep their automatic
+outcome. Without a verdict file one line says so. The header line `Adjudication:` reads none,
+partial (judged of called-for answers) or complete, and names the policy. A run is complete when
+every answer of every group the policy calls for holds a valid verdict. A comparison of several
+runs has an Adjudication column, uses adjudicated rates only when every run is complete, and says
+which it used and under which policy.

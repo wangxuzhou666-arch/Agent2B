@@ -21,8 +21,12 @@ from bench.report import render, render_comparison
 from bench.run import RunConfig, run_benchmark
 from bench.score import score
 from bench.verdicts import (
+    EVERYTHING,
     LINE_SCHEMA,
+    REASONS,
+    STRATA,
     VERDICTS_SCHEMA,
+    Policy,
     adjudicated,
     answer_hash,
     flags_of,
@@ -94,7 +98,9 @@ def test_every_answer_not_marked_correct_is_queued_exactly_once(run, queue):
     reasons = {(c["view"], item["item_id"], c["repeat"]): c["reason"]
                for item in queue["items"] for c in item["copies"]}
     assert all(reasons[key] == "failure" for key in failures)
-    assert "pass" not in set(reasons.values())
+    assert set(reasons.values()) <= set(REASONS)
+    strata = {i["stratum"]: i["selection"] for i in queue["items"]}
+    assert strata["failure"] == "all" and strata["unflagged"] == "sample"
 
 
 def test_an_unflagged_pass_in_a_queued_group_comes_along_as_a_companion(run):
@@ -110,13 +116,32 @@ def test_an_unflagged_pass_in_a_queued_group_comes_along_as_a_companion(run):
     assert all(again.copies[key].reason == "companion" for key in passes)
 
 
-def test_every_flagged_pass_is_queued(run, queue):
+def flagged_passes(run, views):
     by_key = {record_key(r): r for r in run["records"]}
-    flagged = {key for key, r in by_key.items() if r["score"]["outcome"] == "correct"
-               and set(flags_of(r, by_key.get(("A", key[1], key[2])))) - {"call_failed"}}
-    queued = {(c["view"], item["item_id"], c["repeat"]): c["reason"]
-              for item in queue["items"] for c in item["copies"]}
-    assert flagged and all(queued.get(key) == "flagged" for key in flagged)
+    return {key for key, r in by_key.items() if r["score"]["outcome"] == "correct"
+            and key[0] in views
+            and set(flags_of(r, by_key.get(("A", key[1], key[2])))) - {"call_failed"}}
+
+
+def queued_reasons(queue):
+    return {(c["view"], item["item_id"], c["repeat"]): c["reason"]
+            for item in queue["items"] for c in item["copies"]}
+
+
+def test_every_flagged_pass_of_b_is_queued_and_those_of_a_and_c_are_sampled(run):
+    few = export([("run.json", run)], policy=Policy(flagged_ac=3), verdicts=None, now=NOW)
+    queued = queued_reasons(few)
+    b_flagged, ac_flagged = flagged_passes(run, ("B_seen", "B_text")), flagged_passes(
+        run, ("A", "C"))
+    assert b_flagged and all(queued.get(key) == "flagged" for key in b_flagged)
+    in_queue = [key for key in ac_flagged if key in queued]
+    assert in_queue and len(in_queue) < len(ac_flagged)
+    assert all(queued[key] == "flagged" for key in in_queue)
+    drawn = [i for i in few["items"] if i["stratum"] == "flagged_ac"]
+    assert len(drawn) == 3 and all(i["selection"] == "sample" and i["family"] == "AC"
+                                   for i in drawn)
+    every = export([("run.json", run)], policy=Policy(flagged_ac=None), verdicts=None, now=NOW)
+    assert all(queued_reasons(every).get(key) == "flagged" for key in ac_flagged)
 
 
 def test_identical_answers_collapse_into_one_item(run, queue):
@@ -227,38 +252,95 @@ def test_batches_of_two_runs_merge_by_kind(run):
 # ---------------------------------------------------------------- the sample
 
 
-def sampled(selection):
-    return sorted(g.id for g in selection.groups if g.primary == "sample")
+def sampled(selection, stratum):
+    return sorted(g.id for g in selection.groups if g.stratum == stratum and g.drawn)
 
 
-def test_the_sample_is_seeded_and_stable(run):
-    first, second = select(run), select(run)
-    assert sampled(first) == sampled(second)
-    assert len(sampled(first)) == first.sample_size
-    assert sampled(select(run, sample_seed=1)) != sampled(first)
-    small, large = select(run, sample_size=10), select(run, sample_size=30)
-    assert set(sampled(small)) < set(sampled(large))
-    alone = export([("one.json", run)], verdicts=None, now=NOW)
-    together = export([("one.json", run), ("two.json", other_run(run))], verdicts=None,
-                      now=NOW)
-    rid = run_id(run["meta"])
-    assert ([i["id"] for i in alone["items"] if i["primary"] == "sample"]
-            == [i["id"] for i in together["items"]
-                if i["primary"] == "sample" and i["run_id"] == rid])
-
-
-def test_the_sample_holds_only_unflagged_passes_outside_the_queue(run):
+def test_every_group_is_in_exactly_one_stratum_by_what_its_answers_are(run):
     selection = select(run)
+    assert {g.stratum for g in selection.groups} == set(STRATA)
     for group in selection.groups:
-        if group.primary == "sample":
+        reasons = {c.reason for c in group.copies}
+        if group.stratum == "failure":
+            assert "failure" in reasons
+        elif group.stratum in ("flagged_b", "flagged_ac"):
+            assert "failure" not in reasons and "flagged" in reasons
+            assert group.family == ("B" if group.stratum == "flagged_b" else "AC")
+        else:
+            assert reasons == {"unflagged"}
             assert all(c.outcome == "correct" and not set(c.flags) - {"call_failed"}
-                       and c.reason == "sample" for c in group.copies)
-    assert sum(1 for g in selection.groups if g.primary == "pass") > 0
+                       for c in group.copies)
+    assert {g.family for g in selection.groups if g.stratum == "unflagged"} == {"AC", "B"}
+    counts = {s: sum(1 for g in selection.groups if g.stratum == s) for s in STRATA}
+    assert {s: e["groups"] for s, e in selection.strata.items()} == counts
 
 
-def test_a_sample_larger_than_the_pool_takes_the_pool(run):
-    selection = select(run, sample_size=10_000)
-    assert not [g for g in selection.groups if g.primary == "pass"]
+def test_the_default_policy_judges_failures_and_b_flagged_in_full(run):
+    selection = select(run)
+    for stratum in ("failure", "flagged_b"):
+        assert selection.strata[stratum]["selection"] == "all"
+        assert all(g.drawn for g in selection.groups if g.stratum == stratum)
+    assert selection.strata["unflagged"]["drawn"] == 20
+    assert selection.strata["unflagged"]["groups"] > 20
+
+
+@pytest.mark.parametrize(("stratum", "small", "large"), [("flagged_ac", 4, 9),
+                                                          ("unflagged", 10, 30)])
+def test_each_sample_is_seeded_stable_and_nested(run, stratum, small, large):
+    def sizes(n):
+        return {stratum: n}
+
+    first, second = select(run, Policy(**sizes(small))), select(run, Policy(**sizes(small)))
+    assert sampled(first, stratum) == sampled(second, stratum)
+    assert len(sampled(first, stratum)) == small
+    assert sampled(select(run, Policy(**sizes(small), seed=1)), stratum) != sampled(first,
+                                                                                    stratum)
+    bigger = select(run, Policy(**sizes(large)))
+    assert set(sampled(first, stratum)) < set(sampled(bigger, stratum))
+    # another stratum's size does not move this sample
+    other = "unflagged" if stratum == "flagged_ac" else "flagged_ac"
+    assert sampled(select(run, Policy(**sizes(small), **{other: 0})), stratum) == sampled(
+        first, stratum)
+    assert sampled(select(run, Policy(**sizes(small), **{other: None})), stratum) == sampled(
+        first, stratum)
+    policy = Policy(**sizes(small))
+    alone = export([("one.json", run)], policy=policy, verdicts=None, now=NOW)
+    together = export([("one.json", run), ("two.json", other_run(run))], policy=policy,
+                      verdicts=None, now=NOW)
+    rid = run_id(run["meta"])
+    assert ([i["id"] for i in alone["items"] if i["stratum"] == stratum]
+            == [i["id"] for i in together["items"]
+                if i["stratum"] == stratum and i["run_id"] == rid])
+
+
+def test_a_sample_does_not_depend_on_the_order_of_the_records(run):
+    backwards = {**run, "records": list(reversed(run["records"]))}
+    for stratum in ("flagged_ac", "unflagged"):
+        policy = Policy(flagged_ac=4, unflagged=10)
+        assert sampled(select(backwards, policy), stratum) == sampled(select(run, policy),
+                                                                      stratum)
+
+
+def test_a_sample_larger_than_its_stratum_takes_the_stratum(run):
+    selection = select(run, Policy(flagged_ac=10_000, unflagged=10_000))
+    assert all(g.drawn for g in selection.groups)
+    assert all(e["drawn"] == e["groups"] for e in selection.strata.values())
+
+
+def test_the_policy_that_judges_everything_queues_every_answer_once(run):
+    queue = export([("run.json", run)], policy=EVERYTHING, verdicts=None, now=NOW)
+    queued = [(c["view"], i["item_id"], c["repeat"]) for i in queue["items"]
+              for c in i["copies"]]
+    assert sorted(queued) == sorted(record_key(r) for r in run["records"])
+    assert queue["policy"]["name"] == "all"
+    assert set(queue["policy"]["strata"].values()) == {"all"}
+    assert {i["selection"] for i in queue["items"]} == {"all"}
+    assert Policy(flagged_ac=5).name == "custom" and Policy(seed=7).name == "default"
+    # the same items under another policy are another queue: its lines record that policy
+    wide = export([("run.json", run)], policy=Policy(flagged_ac=10_000, unflagged=10_000),
+                  verdicts=None, now=NOW)
+    assert [i["id"] for i in wide["items"]] == [i["id"] for i in queue["items"]]
+    assert wide["queue_id"] != queue["queue_id"]
 
 
 # ---------------------------------------------------------------- flags
@@ -394,7 +476,7 @@ def test_a_degraded_run_is_exported_and_marked(run):
     quiet = next(r for r in degraded["records"] if r["view"] == "A" and r["score"]["correct"]
                  and not flags_of(r, by_key.get(("A", r["item_id"], r["repeat"]))))
     quiet["model_errors"] = [{"call": "chat", "error": "Timeout"}]
-    assert select(degraded).copies[record_key(quiet)].reason in ("pass", "sample", "companion")
+    assert select(degraded).copies[record_key(quiet)].reason in ("unflagged", "companion")
 
 
 def test_a_replayed_run_is_marked(run):
@@ -407,7 +489,17 @@ def test_a_replayed_run_is_marked(run):
 
 
 def test_the_queue_is_self_describing(run, queue):
-    assert queue["schema"] == "bench-adjudication-queue/1"
+    assert queue["schema"] == "bench-adjudication-queue/2"
+    assert queue["policy"]["name"] == "default" and queue["policy"]["seed"] == 2911
+    assert queue["policy"]["strata"] == {"failure": "all", "flagged_b": "all",
+                                         "flagged_ac": 20, "unflagged": 20}
+    assert {i["stratum"] for i in queue["items"]} <= set(queue["legend"]["strata"])
+    for stratum, entry in queue["runs"][0]["strata"].items():
+        items = [i for i in queue["items"] if i["stratum"] == stratum]
+        assert entry["drawn"] == len(items)
+        assert entry["drawn_answers"] == sum(len(i["copies"]) for i in items)
+        assert entry["groups"] >= entry["drawn"] and entry["answers"] >= entry["drawn_answers"]
+        assert entry["selection"] == ("all" if stratum in ("failure", "flagged_b") else "sample")
     assert set(queue["legend"]["outcomes"]) == {"correct", "wrong_number", "abstained",
                                                 "incomplete", "answered"}
     flags = {f for i in queue["items"] for f in i["flags"]}
@@ -542,6 +634,27 @@ def test_a_group_decision_writes_one_line_per_answer(queue, tmp_path):
         assert (line["schema"], line["adjudicator"], line["date"], line["note"]) == (
             LINE_SCHEMA, "tester", "2026-11-30", "ok")
         assert line["queue_item"] == item["id"] and line["outcome"] == "correct"
+        entry = queue["runs"][0]["strata"][item["stratum"]]
+        assert (line["stratum"], line["selection"], line["sample_size"],
+                line["stratum_size"], line["sample_seed"]) == (
+            item["stratum"], entry["selection"], entry["sample_size"], entry["groups"], 2911)
+        assert line["policy"] == {"name": "default", "seed": 2911,
+                                  "strata": queue["policy"]["strata"]}
+
+
+def test_a_line_says_which_strata_were_sampled_with_their_sizes(run, tmp_path):
+    policy = Policy(flagged_ac=4, unflagged=None, seed=5)
+    queue = export([("run.json", run)], policy=policy, verdicts=None, now=NOW)
+    drawn = next(i for i in queue["items"] if i["stratum"] == "flagged_ac")
+    import_verdicts(submission(queue, [{"id": drawn["id"], "outcome": "correct"}]), queue,
+                    tmp_path)
+    line = lines_of(tmp_path, queue)[0]
+    groups = queue["runs"][0]["strata"]["flagged_ac"]["groups"]
+    assert (line["stratum"], line["selection"], line["sample_size"], line["stratum_size"],
+            line["sample_seed"]) == ("flagged_ac", "sample", 4, groups, 5)
+    assert line["policy"] == {"name": "custom", "seed": 5, "strata": {
+        "failure": "all", "flagged_b": "all", "flagged_ac": 4, "unflagged": "all"}}
+    assert Policy.from_json(line["policy"]) == policy
 
 
 def test_a_split_decision_sets_each_b_view(queue, tmp_path):
@@ -639,14 +752,18 @@ def test_without_verdicts_the_report_says_so_in_one_line(run):
 
 
 def test_with_verdicts_the_report_shows_both_columns_and_the_movement(run, queue, tmp_path):
-    failure = next(i for i in queue["items"] if i["family"] == "AC" and i["primary"] ==
+    failure = next(i for i in queue["items"] if i["family"] == "AC" and i["stratum"] ==
                    "failure" and i["answerable"])
     applied = judged(run, queue, tmp_path, [{"id": failure["id"], "outcome": "correct"}])
     text = render(run, applied)
     moved = Counter((c["view"], c["auto_outcome"]) for c in failure["copies"])
     assert "| automatic |" in text and "| adjudicated |" in text
-    assert re.search(r"- Adjudication: partial \(\d+ of \d+\)", text)
-    assert f"Judged by hand: {sum(moved.values())} of " in text
+    assert re.search(r"- Adjudication: partial \(\d+ of \d+\) under the default policy", text)
+    entry = queue["runs"][0]["strata"]["failure"]
+    assert (f"| Answers the scorer did not mark correct | in full | {entry['drawn']} of "
+            f"{entry['groups']} | {entry['drawn_answers']} of {entry['answers']} | "
+            f"{sum(moved.values())} of {entry['drawn_answers']} |") in text
+    assert "| Unflagged passes (both families) | sample of 20 groups, seed 2911 | 20 of " in text
     for (view, auto), count in moved.items():
         assert f"| {view} | {auto} | correct | {count} |" in text
     automatic = sum(1 for r in run["records"] if r["view"] == "A" and r["score"]["correct"])
@@ -654,31 +771,177 @@ def test_with_verdicts_the_report_shows_both_columns_and_the_movement(run, queue
     n = sum(1 for r in run["records"] if r["view"] == "A")
     rows = [line for line in text.splitlines() if line.startswith("|  | adjudicated |")]
     assert f"{100 * (automatic + a_moved) / n:.1f}%" in rows[0]
+    assert rows[0].endswith(f"| {automatic} |")  # A's passes, none of them judged
     assert "### Differences against A, adjudicated" in text
-    assert "No sampled pass has been judged yet" in text
+    assert "No pass of the groups the policy calls for has been judged yet" in text
+    assert f"- A: no sampled pass judged yet; its {automatic} passes nobody judged" in text
+    assert ("The adjudicated rows combine exact corrections, the verdicts on the answers "
+            "judged (the default policy calls for every answer the scorer did not mark "
+            "correct, every flagged pass of B and a sample of A and C's flagged passes and of "
+            "the unflagged passes), with the passes nobody judged") in text
 
 
-def test_the_false_pass_estimate_reads_the_sampled_answers(run, queue, tmp_path):
-    sample = [i for i in queue["items"] if i["primary"] == "sample"]
-    decisions = [{"id": sample[0]["id"], "outcome": "wrong_number"}]
-    decisions += [{"id": i["id"], "outcome": "correct"} for i in sample[1:]]
+SHORT = {"A": "A", "C": "C", "B_seen": "B seen", "B_text": "B text"}  # as the report names them
+
+
+def sample_rows(text):
+    """The false-pass rows of the unflagged stratum (eight cells; the policy row has five)."""
+    return [line for line in text.splitlines()
+            if line.startswith("| Unflagged passes (both families) | sample of 20 groups")
+            and line.count(" | ") == 7]
+
+
+def per_view(items):
+    return Counter(c["view"] for i in items for c in i["copies"])
+
+
+def test_a_sample_with_false_passes_makes_the_wrong_number_rate_a_lower_bound(run, queue,
+                                                                               tmp_path):
+    sample = [i for i in queue["items"] if i["stratum"] == "unflagged"]
+    wrong_item = next(i for i in sample if i["family"] == "AC")
+    decisions = [{"id": i["id"], "outcome": "wrong_number" if i is wrong_item else "correct"}
+                 for i in sample]
     # a judged failure is not part of the estimate
-    failure = next(i for i in queue["items"] if i["primary"] == "failure" and not i["batch"])
+    failure = next(i for i in queue["items"] if i["stratum"] == "failure" and not i["batch"])
     decisions.append({"id": failure["id"], "outcome": failure["allowed_verdicts"][1]})
     applied = judged(run, queue, tmp_path, decisions)
-    answers = sum(len(i["copies"]) for i in sample)
-    wrong = len(sample[0]["copies"])
-    assert len(applied.sample) == answers
+    assert len(applied.judged_passes["unflagged"]) == sum(len(i["copies"]) for i in sample)
+    by_key = {record_key(r): r for r in run["records"]}
+    assert all(by_key[record_key(r)]["score"]["correct"]
+               for s in STRATA for r in applied.judged_passes[s])
     text = render(run, applied)
-    row = next(line for line in text.splitlines() if line.startswith("| **all views** |"))
-    assert row.startswith(f"| **all views** | {answers} | {wrong} | "
-                          f"{100 * wrong / answers:.1f}% [")
-    assert f"{applied.coverage['sample'][0]} of {applied.coverage['sample'][1]} sampled" in text
+    false_pass_rows = [line for line in text.splitlines() if line.count(" | ") == 7
+                       and line.split(" | ")[1] in ("in full", "sample of 20 groups, seed 2911")]
+    assert false_pass_rows and all(int(line.split(" | ")[3]) > 0 for line in false_pass_rows)
+    assert not [line for line in false_pass_rows
+                if line.startswith("| Answers the scorer did not mark correct |")]
+    judged_views, wrong_views = per_view(sample), per_view([wrong_item])
+    rows = {line.split(" | ")[2]: line for line in sample_rows(text)}
+    for view, n in judged_views.items():
+        wrong = wrong_views.get(view, 0)
+        passes = applied.passes[("unflagged", view)]
+        name = SHORT[view]
+        assert rows[name].startswith(
+            f"| Unflagged passes (both families) | sample of 20 groups, seed 2911 | {name} | "
+            f"{passes} | {n} | {wrong} | {100 * wrong / n:.1f}% [")
+        assert rows[name].endswith(f"| {passes - n} |")
+        left = applied.unjudged_of(view)
+        if wrong:
+            assert (f"- **{name}: lower bound.** The samples found {wrong} false pass(es) among "
+                    f"{n} judged passes ({wrong} judged wrong-number), and its {left} passes "
+                    f"nobody judged keep their automatic outcome, so {name}'s adjudicated "
+                    "wrong-number rate is a lower bound") in text
+        else:
+            assert f"- {name}: the samples found no false pass among {n} judged passes" in text
+    assert wrong_views and "Method. A stratum judged in full gives counts" in text
+
+
+def test_a_sample_without_false_passes_gives_an_interval_and_no_bound(run, queue, tmp_path):
+    sample = [i for i in queue["items"] if i["stratum"] == "unflagged"]
+    applied = judged(run, queue, tmp_path, [{"id": i["id"], "outcome": "correct"}
+                                            for i in sample])
+    text = render(run, applied)
+    assert "lower bound" not in text
+    for view, n in per_view(sample).items():
+        assert (f"- {SHORT[view]}: the samples found no false pass among {n} judged passes; its "
+                f"{applied.unjudged_of(view)} passes nobody judged keep their automatic "
+                "outcome") in text
+    rows = sample_rows(text)
+    assert rows and all(" | 0 | 0.0% [0–" in row for row in rows)
+
+
+def test_flagged_passes_of_b_judged_in_full_are_counts_not_estimates(run, queue, tmp_path):
+    flagged = [i for i in queue["items"] if i["stratum"] == "flagged_b" and not i["batch"]]
+    decisions = [{"id": flagged[0]["id"], "outcome": "wrong_number"}]
+    decisions += [{"id": i["id"], "outcome": "correct"} for i in flagged[1:]]
+    text = render(run, judged(run, queue, tmp_path, decisions))
+    row = next(line for line in text.splitlines()
+               if line.startswith("| B's flagged passes | in full | B seen |"))
+    assert "(a count, not an estimate)" in row and "[" not in row.split(" | ")[6]
+    assert "lower bound" not in text  # nothing sampled was judged
+
+
+def complete_under(results, policy, tmp_path):
+    queue = export([("run.json", results)], policy=policy, verdicts=None, now=NOW)
+    import_verdicts(submission(queue, every_verdict(queue)), queue, tmp_path)
+    return queue, adjudicated(results, read_lines(verdict_path(tmp_path, run_id(
+        results["meta"]))))
+
+
+def test_a_run_is_complete_against_the_widest_policy_its_verdicts_were_exported_under(
+        run, tmp_path):
+    small = Policy(flagged_ac=3, unflagged=5)
+    _, applied = complete_under(run, small, tmp_path)
+    assert (applied.state, applied.policy) == ("complete", small)
+    assert "- Adjudication: complete under the custom policy" in render(run, applied)
+    # one more decision from the default queue: the run is now measured against it
+    wider = export([("run.json", run)], verdicts=tmp_path, now=NOW)
+    pending = next(i for i in wider["items"] if not i["done"])
+    import_verdicts(submission(wider, [{"id": pending["id"], "outcome": "correct"}]), wider,
+                    tmp_path)
+    again = adjudicated(run, read_lines(verdict_path(tmp_path, run_id(run["meta"]))))
+    assert again.policy == Policy() and again.state == "partial"
+    assert "- Adjudication: partial (" in render(run, again)
+
+
+def test_judging_everything_leaves_no_pass_unjudged_and_no_bound(run, tmp_path):
+    _, applied = complete_under(run, EVERYTHING, tmp_path)
+    assert applied.state == "complete" and applied.policy.name == "all"
+    assert not applied.sampled() and sum(applied.unjudged.values()) == 0
+    text = render(run, applied)
+    assert "lower bound" not in text and "the samples found" not in text
+    assert ("the all policy calls for every answer the scorer did not mark correct, every "
+            "flagged pass of B, every flagged pass of A and C and every unflagged pass") in text
+
+
+def test_no_bound_where_no_pass_is_left_unjudged_or_nothing_is_sampled(run, tmp_path):
+    _, applied = complete_under(run, Policy(flagged_ac=10_000, unflagged=10_000), tmp_path)
+    assert applied.state == "complete" and applied.sampled() == ["flagged_ac", "unflagged"]
+    text = render(run, applied)
+    assert "lower bound" not in text and "the samples found" not in text
+    everything = export([("run.json", run)], policy=EVERYTHING, verdicts=None, now=NOW)
+    half = every_verdict(everything)[: len(everything["items"]) // 2]
+    import_verdicts(submission(everything, half), everything, tmp_path / "half")
+    partial = adjudicated(run, lines_of(tmp_path / "half", everything))
+    assert partial.state == "partial" and sum(partial.unjudged.values()) > 0
+    assert "no sampled pass judged yet" not in render(run, partial)
+
+
+def test_verdicts_outside_the_called_groups_apply_but_no_estimate_reads_them(run, tmp_path):
+    queue, _ = complete_under(run, EVERYTHING, tmp_path)
+    lines = [{**line, "policy": queue["policy"] | {"name": "default", "strata": {
+        "failure": "all", "flagged_b": "all", "flagged_ac": 20, "unflagged": 20}}}
+             for line in lines_of(tmp_path, queue)]
+    applied = adjudicated(run, lines)
+    drawn = select(run)
+    called = {c.key for g in drawn.queued() for c in g.copies}
+    assert applied.state == "complete" and applied.other == len(run["records"]) - len(called)
+    assert {record_key(r) for r in applied.judged_passes["unflagged"]} == {
+        c.key for g in drawn.queued() if g.stratum == "unflagged" for c in g.copies}
+    assert (f"{applied.other} more answer(s) hold a verdict outside the groups the policy "
+            "calls for") in render(run, applied)
+
+
+def test_the_policy_is_rebuilt_from_the_seed_most_lines_carry(run, queue, tmp_path):
+    judged(run, queue, tmp_path, every_verdict(queue))
+    lines = lines_of(tmp_path, queue)
+    other = {"name": "custom", "seed": 7, "strata": {**queue["policy"]["strata"],
+                                                       "unflagged": "all"}}
+    mixed = [{**line, "policy": other} for line in lines[:2]] + lines[2:]
+    assert adjudicated(run, mixed).policy == Policy()
+    most = [{**line, "policy": other} for line in lines[:-2]] + lines[-2:]
+    assert adjudicated(run, most).policy == Policy(unflagged=None, seed=7)
+    wider = {"name": "custom", "seed": 2911, "strata": {**queue["policy"]["strata"],
+                                                         "unflagged": "all"}}
+    one = [{**lines[0], "policy": wider}, *lines[1:]]  # all beats any size of the same seed
+    assert adjudicated(run, one).policy == Policy(unflagged=None)
+    bare = [{k: v for k, v in line.items() if k != "policy"} for line in lines]
+    assert adjudicated(run, bare).policy == Policy()
 
 
 def test_a_verdict_whose_answer_changed_is_ignored_with_a_warning(run, queue, tmp_path,
                                                                   by_id):
-    item = next(i for i in queue["items"] if i["family"] == "AC" and i["primary"] == "failure"
+    item = next(i for i in queue["items"] if i["family"] == "AC" and i["stratum"] == "failure"
                 and i["answerable"])
     import_verdicts(submission(queue, [{"id": item["id"], "outcome": "correct"}]), queue,
                     tmp_path)
@@ -737,7 +1000,9 @@ def test_the_comparison_uses_adjudicated_rates_only_when_every_run_is_complete(r
     assert (full.state, also.state) == ("complete", "complete")
     named = [("one.json", run), ("two.json", other)]
     both = render_comparison(named, [full, also])
-    assert "**adjudicated**: every run's adjudication is complete" in both
+    assert ("**adjudicated**: every run's adjudication is complete (policy: default in runs "
+            "1 and 2 (") in both
+    assert "Passes nobody judged keep their automatic outcome" in both
     correct_a = next(line for line in both.splitlines()
                      if line.startswith("| A  baseline agent | Correct |"))
     assert correct_a.count("100.0%") == 2
@@ -749,7 +1014,8 @@ def test_the_comparison_uses_adjudicated_rates_only_when_every_run_is_complete(r
     mixed = render_comparison(named, [full, halfway])
     assert "**automatic**" in mixed and "complete in run 1" in mixed
     assert "partial in run 2" in mixed
-    assert re.search(r"\| complete \|\n.*\| partial \(\d+ of \d+\) \|", mixed)
+    assert re.search(r"\| complete under the default policy \|\n"
+                     r".*\| partial \(\d+ of \d+\) under the default policy \|", mixed)
     automatic = render_comparison(named, [full, adjudicated(other, None)])
     assert "none in run 2" in automatic
     assert next(line for line in automatic.splitlines()
@@ -789,3 +1055,25 @@ def test_export_and_import_from_the_command_line(run, tmp_path, capsys):
     assert main(["export", str(source), "--out", str(tmp_path / "no.json")]) == 1
     assert "bench.rescore" in capsys.readouterr().err
     assert not (tmp_path / "no.json").exists()
+
+
+def test_the_command_line_sets_the_policy(run, tmp_path, capsys):
+    source = tmp_path / "run.json"
+    source.write_text(json.dumps(run), encoding="utf-8")
+    out = tmp_path / "queue.json"
+
+    def policy(*flags):
+        assert main(["export", str(source), "--out", str(out), "--dir", str(tmp_path / "v"),
+                     *flags]) == 0
+        return json.loads(out.read_text(encoding="utf-8"))["policy"]
+
+    assert policy()["strata"] == {"failure": "all", "flagged_b": "all", "flagged_ac": 20,
+                                  "unflagged": 20}
+    custom = policy("--flagged-ac", "3", "--unflagged", "all", "--seed", "4")
+    assert (custom["name"], custom["seed"], custom["strata"]["flagged_ac"],
+            custom["strata"]["unflagged"]) == ("custom", 4, 3, "all")
+    assert set(policy("--all")["strata"].values()) == {"all"}
+    assert "policy all (seed 2911)" in capsys.readouterr().out
+    for flags in (["--all", "--unflagged", "3"], ["--flagged-ac", "x"], ["--unflagged", "-1"]):
+        with pytest.raises(SystemExit):
+            main(["export", str(source), "--out", str(out), *flags])

@@ -1,9 +1,11 @@
 """Human adjudication: export the answers to judge as a queue, import the verdicts.
 
 ``python -m bench.adjudicate export <result.json> [more.json] --out <queue.json>`` writes one
-queue for one or more runs: every answer the automatic scorer did not mark correct, every pass
-with a risk flag, and a seeded random sample of the other passes (``bench.verdicts`` says how
-they are chosen and grouped). Each item holds what a person needs to judge it without opening
+queue for one or more runs under a policy. The default: every answer the automatic scorer did
+not mark correct and every flagged pass of B, in full; a seeded random sample of 20 groups of
+A and C's flagged passes and of 20 groups of unflagged passes, per run (``bench.verdicts`` says
+how they are chosen and grouped). ``--flagged-ac`` and ``--unflagged`` set those sizes,
+``--all`` exports every answer. Each item holds what a person needs to judge it without opening
 another file. A click-through page shows the queue and hands back the decisions.
 
 ``python -m bench.adjudicate import <verdicts.json> --queue <queue.json>`` checks those
@@ -33,7 +35,10 @@ from .report import evidence_source, is_dry_run, scorer_version
 from .score import ABSTAIN_RE, OUTCOMES, SCORER_VERSION, VIEWS, abstention_kind, is_number, score
 from .verdicts import (
     ADJUDICATIONS,
+    ALL,
     ASK_BACK_KINDS,
+    DEFAULT_POLICY,
+    EVERYTHING,
     FAMILY_LABELS,
     FLAGS,
     LINE_SCHEMA,
@@ -41,9 +46,12 @@ from .verdicts import (
     REASONS,
     SAMPLE_SEED,
     SAMPLE_SIZE,
+    STRATA,
+    STRATUM_LABELS,
     VERDICTS_SCHEMA,
     Copy,
     Group,
+    Policy,
     Selection,
     adjudicated,
     allowed_outcomes,
@@ -323,7 +331,8 @@ def item_of(group: Group, item: Item, run: Mapping[str, Any], selection: Selecti
                           for t in item.expected_text],
         "expected_tool": item.expected_tool, "expected_params": dict(item.expected_params),
         "answer": answer, "automatic": automatic, "tool_outputs": outputs, "flags": flags,
-        "reasons": group.reasons, "primary": group.primary,
+        "reasons": group.reasons, "stratum": group.stratum,
+        "selection": selection.strata[group.stratum]["selection"],
         "copies": [{"view": c.record["view"], "repeat": c.record["repeat"],
                     "answer_hash": c.hash, "auto_outcome": c.outcome, "reason": c.reason,
                     "flags": c.flags, "call_failed": "call_failed" in c.flags}
@@ -348,7 +357,7 @@ def run_entry(name: str, results: Mapping[str, Any], selection: Selection) -> di
             "scorer_version": scorer_version(meta), "evidence": evidence_source(meta),
             "degraded": bool(meta.get("degraded")), "failed_calls": meta.get("failed_calls", 0),
             "dry_run": is_dry_run(meta), "answers": len(results["records"]),
-            "sample_seed": selection.sample_seed, "sample_size": selection.sample_size}
+            "strata": selection.strata}
 
 
 def _done(results: Mapping[str, Any], directory: Path | None) -> dict[tuple[str, str, int], str]:
@@ -374,7 +383,7 @@ def counts_of(items: Sequence[Mapping[str, Any]], batches: Sequence[Mapping[str,
         if item["id"] in batched:
             block["batched_items"] += 1
         else:
-            block["decisions"][item["primary"]] += 1
+            block["decisions"][item["stratum"]] += 1
     for families in out.values():
         for block in families.values():
             block["answers"] = dict(block["answers"])
@@ -387,11 +396,23 @@ def counts_of(items: Sequence[Mapping[str, Any]], batches: Sequence[Mapping[str,
             + sum(1 for b in batches if not b["done"])}
 
 
-def export(named: Sequence[tuple[str, Mapping[str, Any]]], *, sample_size: int = SAMPLE_SIZE,
-           sample_seed: int = SAMPLE_SEED, verdicts: Path | None = ADJUDICATIONS,
+POLICY_UNIT = ("a group of identical answers (one decision): the strata are of groups, and a "
+               "sample draws groups")
+POLICY_METHOD = ("per run and per sampled stratum, the stratum's group ids sorted, shuffled "
+                 "with random.Random('<seed>/<run id>/<stratum>'), the first N drawn: a larger "
+                 "N contains the smaller, and another stratum or run does not change it")
+
+
+def policy_entry(policy: Policy) -> dict[str, Any]:
+    return {**policy.as_json(), "labels": STRATUM_LABELS, "unit": POLICY_UNIT,
+            "method": POLICY_METHOD}
+
+
+def export(named: Sequence[tuple[str, Mapping[str, Any]]], *,
+           policy: Policy = DEFAULT_POLICY, verdicts: Path | None = ADJUDICATIONS,
            now: str | None = None) -> dict[str, Any]:
-    """The queue for these result files; raises ``Refused``. ``verdicts`` is where committed
-    verdicts are read to mark items already done (None: read none)."""
+    """The queue for these result files under ``policy``; raises ``Refused``. ``verdicts`` is
+    where committed verdicts are read to mark items already done (None: read none)."""
     world = build_world()
     try:
         all_items = build_questions(world)
@@ -406,7 +427,7 @@ def export(named: Sequence[tuple[str, Mapping[str, Any]]], *, sample_size: int =
         raise Refused(problems)
     runs, groups = [], []
     for name, results in named:
-        selection = select(results, sample_size=sample_size, sample_seed=sample_seed)
+        selection = select(results, policy)
         run = run_entry(name, results, selection)
         runs.append(run)
         done = _done(results, verdicts)
@@ -414,8 +435,8 @@ def export(named: Sequence[tuple[str, Mapping[str, Any]]], *, sample_size: int =
     members = {kind: [e[0].id for e in groups if e[0].ask_back == kind] for kind in ASK_BACK_KINDS}
     batch_of = {gid: f"ask-back/{kind}" for kind, gids in members.items() if len(gids) > 1
                 for gid in gids}
-    order = {"failure": 0, "flagged": 1, "sample": 2}
-    queued = sorted(groups, key=lambda e: (runs.index(e[1]), order[e[0].primary],
+    order = list(STRATA)
+    queued = sorted(groups, key=lambda e: (runs.index(e[1]), order.index(e[0].stratum),
                                            e[0].family != "AC", e[0].item_id, e[0].id))
     out_items = [item_of(g, items[g.item_id], run, selection, done, batch_of.get(g.id))
                  for g, run, selection, done in queued]
@@ -429,18 +450,16 @@ def export(named: Sequence[tuple[str, Mapping[str, Any]]], *, sample_size: int =
                         "answers": sum(len(i["copies"]) for i in listed),
                         "auto_outcome": "abstained", "allowed_verdicts": allowed_outcomes(True),
                         "done": all(i["done"] for i in listed)})
-    queue_id = digest([QUEUE_SCHEMA, [r["run_id"] for r in runs], sample_seed, sample_size,
+    queue_id = digest([QUEUE_SCHEMA, [r["run_id"] for r in runs], policy.as_json(),
                        [i["id"] for i in out_items]])
     return {
         "schema": QUEUE_SCHEMA, "queue_id": queue_id,
         "created_at": now or datetime.now(UTC).isoformat(timespec="seconds"),
         "scorer_version": SCORER_VERSION, "question_set_digest": current,
-        "sample": {"size": sample_size, "seed": sample_seed,
-                   "unit": "a group of identical answers whose every answer is an unflagged "
-                           "pass and that holds no queued answer"},
+        "policy": policy_entry(policy),
         "legend": {"outcomes": {k: OUTCOME_LEGEND[k] for k in OUTCOMES}, "views": VIEW_LEGEND,
                    "families": FAMILY_LABELS, "flags": FLAGS, "reasons": REASONS,
-                   "decisions": DECISION_LEGEND},
+                   "strata": STRATA, "decisions": DECISION_LEGEND},
         "verdict_format": VERDICT_FORMAT,
         "runs": runs, "counts": counts_of(out_items, batches), "batches": batches,
         "items": out_items,
@@ -535,18 +554,22 @@ def submission_problems(submission: Any, queue: Mapping[str, Any]) -> list[str]:
 
 def _line(item: Mapping[str, Any], copy: Mapping[str, Any], run: Mapping[str, Any],
           submission: Mapping[str, Any], outcome: str, note: str, decision: str,
-          covered: int, batch: str | None, queue_id: str) -> dict[str, Any]:
+          covered: int, batch: str | None, queue: Mapping[str, Any]) -> dict[str, Any]:
+    stratum = run["strata"][item["stratum"]]
     return {"schema": LINE_SCHEMA, "run_id": item["run_id"], "view": copy["view"],
             "item_id": item["item_id"], "repeat": copy["repeat"],
             "answer_hash": copy["answer_hash"], "outcome": outcome,
             "auto_outcome": copy["auto_outcome"], "note": note,
             "adjudicator": submission["adjudicator"].strip(), "date": submission["date"],
-            "decision": decision, "covered": covered, "queue_id": queue_id,
+            "decision": decision, "covered": covered, "queue_id": queue["queue_id"],
             "queue_item": item["id"], "batch": batch, "reason": copy["reason"],
             "flags": copy["flags"], "scorer_version": run["scorer_version"],
             "evidence": run["evidence"], "run_degraded": run["degraded"],
             "call_failed": copy["call_failed"], "dry_run": run["dry_run"],
-            "sample_seed": run["sample_seed"], "sample_size": run["sample_size"]}
+            "stratum": item["stratum"], "selection": stratum["selection"],
+            "sample_size": stratum["sample_size"], "stratum_size": stratum["groups"],
+            "sample_seed": queue["policy"]["seed"],
+            "policy": {k: queue["policy"][k] for k in ("name", "seed", "strata")}}
 
 
 def expand(submission: Mapping[str, Any], queue: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -566,8 +589,7 @@ def expand(submission: Mapping[str, Any], queue: Mapping[str, Any]) -> list[dict
             covered = (len(item["copies"]) if "outcome" in verdict
                        else sum(1 for c in item["copies"] if c["view"] == copy["view"]))
             lines.append(_line(item, copy, runs[item["run_id"]], submission, outcome, note,
-                               "single" if covered == 1 else "group", covered, None,
-                               queue["queue_id"]))
+                               "single" if covered == 1 else "group", covered, None, queue))
     for entry in submission.get("batches") or []:
         batch = next(b for b in queue["batches"] if b["id"] == entry["batch"])
         members = [items[i] for i in batch["items"] if i not in decided]
@@ -576,7 +598,7 @@ def expand(submission: Mapping[str, Any], queue: Mapping[str, Any]) -> list[dict
             for copy in item["copies"]:
                 lines.append(_line(item, copy, runs[item["run_id"]], submission,
                                    entry["outcome"], entry.get("note", ""), "batch", covered,
-                                   batch["id"], queue["queue_id"]))
+                                   batch["id"], queue))
     return lines
 
 
@@ -658,7 +680,13 @@ def counts_lines(queue: Mapping[str, Any]) -> list[str]:
     counts = queue["counts"]
     lines = [f"{counts['answers']} answers in {counts['items']} items; {counts['decisions']} "
              f"decisions ({counts['batches']} of them batches), {counts['pending_decisions']} "
-             "still to make"]
+             "still to make",
+             f"policy {queue['policy']['name']} (seed {queue['policy']['seed']}): " + "; ".join(
+                 f"{s} {'all' if v == ALL else f'sample of {v}'}"
+                 for s, v in queue["policy"]["strata"].items())]
+    for run in queue["runs"]:
+        lines.append(f"  {run['run_id']} strata, groups drawn of groups: " + "; ".join(
+            f"{s} {e['drawn']} of {e['groups']}" for s, e in run["strata"].items()))
     for rid, families in counts["runs"].items():
         for family, block in families.items():
             decisions = ", ".join(f"{k} {v}" for k, v in sorted(block["decisions"].items()))
@@ -669,6 +697,15 @@ def counts_lines(queue: Mapping[str, Any]) -> list[str]:
     return lines
 
 
+def sample_size(text: str) -> int | str:
+    """A sample size on the command line: a whole number of groups, 0 or more, or 'all'."""
+    if text == ALL:
+        return ALL
+    if not text.isdigit():
+        raise argparse.ArgumentTypeError(f"{text!r} is not a number of groups or 'all'")
+    return int(text)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="python -m bench.adjudicate",
                                      description="Export answers to judge; import verdicts.")
@@ -676,10 +713,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     out = commands.add_parser("export", help="write the queue for one or more result files")
     out.add_argument("result", nargs="+", help="result JSON files (scorer v2, with evidence)")
     out.add_argument("--out", required=True, help="where to write the queue JSON")
-    out.add_argument("--sample", type=int, default=SAMPLE_SIZE,
-                     help=f"unflagged pass groups drawn per run (default {SAMPLE_SIZE})")
+    out.add_argument("--flagged-ac", type=sample_size,
+                     help="groups of A and C's flagged passes drawn per run, or 'all' "
+                          f"(default {SAMPLE_SIZE})")
+    out.add_argument("--unflagged", type=sample_size,
+                     help="groups of unflagged passes drawn per run, both families, or 'all' "
+                          f"(default {SAMPLE_SIZE})")
+    out.add_argument("--all", action="store_true",
+                     help="judge every stratum in full: every answer of every run")
     out.add_argument("--seed", type=int, default=SAMPLE_SEED,
-                     help=f"seed of the sample (default {SAMPLE_SEED})")
+                     help=f"seed of the samples (default {SAMPLE_SEED})")
     out.add_argument("--dir", default=str(ADJUDICATIONS),
                      help="verdict directory read to mark items already decided")
     take = commands.add_parser("import", help="write the decisions the page handed back")
@@ -691,13 +734,18 @@ def main(argv: Sequence[str] | None = None) -> int:
                       help="replace verdicts already there that differ")
     args = parser.parse_args(argv)
     if args.command == "export":
-        if args.sample < 0:
-            parser.error("--sample must be 0 or more")
+        given = (args.flagged_ac, args.unflagged)
+        if args.all and given != (None, None):
+            parser.error("--all judges every stratum in full: leave out --flagged-ac and "
+                         "--unflagged")
+        sizes = [EVERYTHING.size(s) if args.all else SAMPLE_SIZE if value is None
+                 else None if value == ALL else value
+                 for s, value in zip(("flagged_ac", "unflagged"), given, strict=True)]
+        policy = Policy(flagged_ac=sizes[0], unflagged=sizes[1], seed=args.seed)
         named = [(Path(p).name, json.loads(Path(p).read_text(encoding="utf-8")))
                  for p in args.result]
         try:
-            queue = export(named, sample_size=args.sample, sample_seed=args.seed,
-                           verdicts=Path(args.dir))
+            queue = export(named, policy=policy, verdicts=Path(args.dir))
         except Refused as refused:
             return _refused("no queue was written", refused.problems)
         Path(args.out).write_text(json.dumps(queue, ensure_ascii=False, indent=1) + "\n",
