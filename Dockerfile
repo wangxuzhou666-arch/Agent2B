@@ -11,11 +11,11 @@
 # the same release. Move a tag and its digest together; `docker buildx imagetools inspect
 # <image:tag>` prints the digest.
 
-FROM ghcr.io/astral-sh/uv:0.13.5@sha256:32a7bb39b496babbd997b0a39a4d66c126bdaf5661b302bf6f06abda8deca6ff AS uv
+FROM ghcr.io/astral-sh/uv:0.13.17@sha256:8378047194bd6f361220fb1a9af9cebb3f348ae967f2c7d5997d47fc3dd64fe9 AS uv
 
 # Node for the Pi worker, on the same release as the console image (web/Dockerfile). This stage
 # installs the worker's packages; the runtime stage also takes the `node` binary from here.
-FROM node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea AS pi
+FROM node:26.15.0-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS pi
 WORKDIR /app/harness/pi
 COPY harness/pi/package.json harness/pi/package-lock.json ./
 # The lockfile's exact tree, install scripts off (none is needed). Source maps and type
@@ -28,7 +28,7 @@ RUN --mount=type=cache,target=/root/.npm \
         \( -name '*.map' -o -name '*.d.ts' -o -name '*.d.mts' -o -name '*.d.cts' \) -delete
 
 
-FROM python:3.13.17-slim-trixie@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962 AS build
+FROM python:3.15.3-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS build
 COPY --from=uv /uv /uvx /bin/
 
 # Bytecode is compiled here because the runtime filesystem is read-only. UV_LINK_MODE=copy
@@ -54,7 +54,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable
 
 
-FROM python:3.13.17-slim-trixie@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962 AS runtime
+FROM python:3.15.3-slim-trixie@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d AS runtime
 
 LABEL org.opencontainers.image.title="twotrack-api" \
       org.opencontainers.image.description="twotrack API server" \
