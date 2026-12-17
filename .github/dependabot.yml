@@ -1,18 +1,27 @@
 version: 2
+# Monthly. Each ecosystem's minor and patch updates arrive as one pull request, and
+# .github/workflows/dependabot-automerge.yml turns on auto-merge for them, so they land once the
+# required checks pass. Major updates stay as their own pull requests for a person to review.
 updates:
   - package-ecosystem: uv
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      uv-minor-and-patch:
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
+    groups:
+      actions-minor-and-patch:
+        update-types: [minor, patch]
   # the console (pnpm; Dependabot's npm ecosystem reads pnpm-lock.yaml)
   - package-ecosystem: npm
     directory: /web
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       web-minor-and-patch:
         update-types: [minor, patch]
@@ -21,7 +30,7 @@ updates:
   - package-ecosystem: npm
     directory: /harness/pi
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       pi:
         patterns: ["@earendil-works/*"]
@@ -33,7 +42,7 @@ updates:
       - /
       - /web
     schedule:
-      interval: weekly
+      interval: monthly
     groups:
       base-images:
         patterns: ["*"]
@@ -41,4 +50,4 @@ updates:
   - package-ecosystem: docker-compose
     directory: /
     schedule:
-      interval: weekly
+      interval: monthly
