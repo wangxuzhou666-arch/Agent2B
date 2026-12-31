@@ -56,7 +56,10 @@ def _visible_values(session: Session, runtime: Runtime, entity_id: str,
              responses=errors(400, 401, 403, 404, 413, 422))
 async def preview_import(
     entity_id: str,
-    file: UploadFile = File(description="CSV or XLSX; the type is detected from the content"),
+    file: UploadFile = File(
+        description="CSV or XLSX; the type is detected from the content",
+        json_schema_extra={"format": "binary"},
+    ),
     session: Session = Depends(authenticated),
     runtime: Runtime = Depends(get_runtime),
     language: Language = Depends(reply_language),
