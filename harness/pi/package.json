@@ -11,7 +11,8 @@
   },
   "dependencies": {
     "@earendil-works/pi-agent-core": "1.2.0",
-    "@earendil-works/pi-ai": "1.2.0"
+    "@earendil-works/pi-ai": "1.2.0",
+    "@earendil-works/pi-telemetry": "1.2.0"
   },
   "overrides": {
     "@earendil-works/pi-agent-core": "1.2.0",

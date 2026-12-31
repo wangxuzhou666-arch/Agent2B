@@ -205,6 +205,12 @@ def test_a_node_that_is_not_there_is_refused(tmp_path, monkeypatch):
         locate_harness(root)
 
 
+def test_pi_packages_share_one_release():
+    package = json.loads((pi.DEFAULT_HARNESS_DIR / "package.json").read_text(encoding="utf-8"))
+    assert package["dependencies"] == PINS
+    assert len(set(PINS.values())) == 1
+
+
 def test_drifted_versions_are_refused(tmp_path):
     expected = PINS["@earendil-works/pi-ai"]
     drift = "0.0.0" if expected != "0.0.0" else "0.0.1"
