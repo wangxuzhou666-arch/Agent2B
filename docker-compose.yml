@@ -238,7 +238,7 @@ services:
   # ---- profile "ollama": a local model server -------------------------------------------------
   ollama:
     profiles: ["ollama"]
-    image: ollama/ollama:0.40.11@sha256:dea72d1e22270fe095b68fdf756d2b489d615643c5a2eaebbc5f569181e322d8
+    image: ollama/ollama:0.40.26@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5
     restart: unless-stopped
     volumes:
       - ollama:/root/.ollama
@@ -261,7 +261,7 @@ services:
   # One-shot: make sure the model is there, then exit. `api` waits for it.
   ollama-pull:
     profiles: ["ollama"]
-    image: ollama/ollama:0.40.11@sha256:dea72d1e22270fe095b68fdf756d2b489d615643c5a2eaebbc5f569181e322d8
+    image: ollama/ollama:0.40.26@sha256:668c3d617fb5909328accbb74eb435e2fde5573a6b8227636c6d90fa0abf52b5
     restart: "no"
     depends_on:
       ollama:
