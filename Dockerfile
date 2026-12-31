@@ -30,6 +30,9 @@ RUN --mount=type=cache,target=/root/.npm \
 
 FROM python:3.13.17-slim-trixie@sha256:d98cc29d3266e535dd9da1099688d9cb3ca4753813571e071763d17725460962 AS build
 COPY --from=uv /uv /uvx /bin/
+# New interpreters can predate binary wheels. Keep the compiler in the build stage.
+RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
+ && rm -rf /var/lib/apt/lists/*
 
 # Bytecode is compiled here because the runtime filesystem is read-only. UV_LINK_MODE=copy
 # because the cache mount and the venv are on different filesystems. UV_PYTHON_DOWNLOADS=never

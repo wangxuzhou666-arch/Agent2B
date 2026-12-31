@@ -677,6 +677,7 @@ export interface components {
         Body_preview_import: {
             /**
              * File
+             * Format: binary
              * @description CSV or XLSX; the type is detected from the content
              */
             file: string;

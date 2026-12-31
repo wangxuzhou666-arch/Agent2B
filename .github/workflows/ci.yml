@@ -144,7 +144,7 @@ jobs:
           docker export "$(docker compose ps -aq web)" | tar -tv > "$files"
           # created only to read the image: the steps below start from no containers, as before
           docker compose rm --force api web
-          hits=$(awk '$1 !~ /^l/ && tolower($0) ~ /sharp|libvips|@img/ { print $NF }' "$files")
+          hits=$(awk -f scripts/image-files.awk "$files")
           if [ -n "$hits" ]; then
             echo "::error::the console image contains sharp or libvips files, see web/next.config.ts"
             echo "$hits" | sed -n '1,20p'

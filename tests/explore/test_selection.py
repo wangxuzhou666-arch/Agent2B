@@ -7,6 +7,7 @@ opens anything (``ExplorerUnavailable``), and nothing falls back to the built-in
 """
 
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 
@@ -205,9 +206,11 @@ def test_a_node_that_is_not_there_is_refused(tmp_path, monkeypatch):
 
 
 def test_drifted_versions_are_refused(tmp_path):
-    root = install(tmp_path / "pi", {**PINS, "@earendil-works/pi-ai": "1.3.0"})
-    with pytest.raises(ExplorerUnavailable,
-                       match=r"pi-ai 1\.2\.0 is not installed .* \(found 1\.3\.0\)"):
+    expected = PINS["@earendil-works/pi-ai"]
+    drift = "0.0.0" if expected != "0.0.0" else "0.0.1"
+    root = install(tmp_path / "pi", {**PINS, "@earendil-works/pi-ai": drift})
+    message = rf"pi-ai {re.escape(expected)} is not installed .* \(found {re.escape(drift)}\)"
+    with pytest.raises(ExplorerUnavailable, match=message):
         locate_harness(root, node=fake_node(tmp_path, "v24.0.0"))
 
 
