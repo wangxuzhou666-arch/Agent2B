@@ -16,8 +16,8 @@ Node 22.19 or newer. From this directory:
 npm ci --ignore-scripts
 ```
 
-`package.json` pins `@earendil-works/pi-agent-core`, `pi-ai` and `pi-telemetry` to exactly
-`1.2.0`; `overrides` keeps their internal caret ranges on the pins, and the committed lockfile
+`package.json` pins `@earendil-works/pi-agent-core`, `pi-ai` and `pi-telemetry` as direct dependencies
+on one release so the updater sees all three. The `overrides` map keeps their internal caret ranges on the pins, and the committed lockfile
 fixes every transitive version. Install scripts are skipped; none is needed. At startup the
 worker reads the installed versions, reports them in its `hello` line and exits if any differs
 from the pins. The host checks them too, and refuses to start when Node or this install is
