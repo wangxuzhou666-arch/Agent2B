@@ -1,24 +1,40 @@
-name: dependabot auto-merge
+name: Dependabot auto-merge
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
 
-# Turns on auto-merge for Dependabot's minor and patch updates. GitHub then merges each one
-# once the required checks of the main-pr-ci ruleset pass; a failing check keeps it open.
-# Major updates, and groups that contain one, are left for a person to review.
-
-on: pull_request
-
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   automerge:
-    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'wangxuzhou666-arch/Agent2B'
+    if: >-
+      github.actor == 'dependabot[bot]' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
     runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - id: meta
         uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-      - if: steps.meta.outputs.update-type != 'version-update:semver-major'
-        run: gh pr merge --auto --squash "$PR_URL"
+      - name: Queue only verified minor and patch updates behind required CI
+        if: >-
+          steps.meta.outputs.maintainer-changes == 'false' &&
+          (steps.meta.outputs.update-type == 'version-update:semver-minor' ||
+           steps.meta.outputs.update-type == 'version-update:semver-patch')
         env:
-          PR_URL: ${{ github.event.pull_request.html_url }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Without a required check, --auto could merge immediately.
+          gh api "repos/$GITHUB_REPOSITORY/rules/branches/main" |
+            jq -e 'any(.[] | select(.type == "required_status_checks")
+              | .parameters.required_status_checks[]; .integration_id == 15368)' >/dev/null
+          gh pr merge "$PR" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD_SHA"

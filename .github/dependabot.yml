@@ -33,6 +33,7 @@ updates:
       interval: monthly
     groups:
       pi:
+        update-types: [minor, patch]
         patterns: ["@earendil-works/*"]
   # base images: the API image (Dockerfile) and the console image (web/Dockerfile). They share
   # the pinned node image, so one entry and one group move them together in a single pull request
@@ -45,9 +46,13 @@ updates:
       interval: monthly
     groups:
       base-images:
+        update-types: [minor, patch]
         patterns: ["*"]
   # the images docker-compose.yml names (the Ollama server of the "ollama" profile)
   - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: monthly
+    groups:
+      compose-minor-and-patch:
+        update-types: [minor, patch]
