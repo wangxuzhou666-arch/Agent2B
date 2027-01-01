@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@fontsource/libre-baskerville':
-        specifier: 5.3.0
-        version: 5.3.0
+        specifier: 6.0.1
+        version: 6.0.1
       class-variance-authority:
         specifier: 0.7.1
         version: 0.7.1
@@ -419,8 +419,8 @@ packages:
   '@floating-ui/utils@0.2.13':
     resolution: {integrity: sha512-5dSoJ3TQsGLtUbvINWs/cpQv8VIzMF7s3axJYsYdhE7D8CFVwT60c3RTEuXZVCmwlIp36dqaeBQ5mvy4c0A2jg==}
 
-  '@fontsource/libre-baskerville@5.3.0':
-    resolution: {integrity: sha512-IA6OLq36/JWMX70Fha15sri2qWsijFh7hgdDXCRZHjKUHtWarLQoiGilvm7iMqm7HiYFEv9acF3+IuRHO9kUiA==}
+  '@fontsource/libre-baskerville@6.0.1':
+    resolution: {integrity: sha512-2iahyASAaB5DDoq6nP97f0UA+stlfNMK9PTUkr6vh8TI+MslxGUWfFZYSS6uQoy0aijkQ25L1K3anFNmMHttCA==}
 
   '@formatjs/fast-memoize@3.1.8':
     resolution: {integrity: sha512-Y9YFFfeBDkAWmLWD3LVNHbHlyELsP2lYRNoY6+QhtPh1/ujCiX5QYBzAqe0cWdkCxKVezHLt0qjWz1veEUV7UA==}
@@ -5258,7 +5258,7 @@ snapshots:
 
   '@floating-ui/utils@0.2.13': {}
 
-  '@fontsource/libre-baskerville@5.3.0': {}
+  '@fontsource/libre-baskerville@6.0.1': {}
 
   '@formatjs/fast-memoize@3.1.8': {}
 

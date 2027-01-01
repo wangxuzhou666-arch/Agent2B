@@ -23,7 +23,7 @@
     "check:api": "openapi-typescript ../openapi.json --output src/lib/api-types.ts --check"
   },
   "dependencies": {
-    "@fontsource/libre-baskerville": "5.3.0",
+    "@fontsource/libre-baskerville": "6.0.1",
     "class-variance-authority": "0.7.1",
     "cn": "0.5.2",
     "lucide-react": "1.96.0",
