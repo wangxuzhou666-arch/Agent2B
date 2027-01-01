@@ -113,7 +113,7 @@ def run_probe(harness: PiHarness, home: Path, body: str, *args: str,
               key: str | None = None) -> Probe:
     """Run ``body`` in Node as the host runs the worker: its argv minus the script, its
     environment, ``home`` as cwd. Returns the one JSON line the probe printed."""
-    *lockdown, script = harness.argv()
+    *lockdown, script = harness.argv(model_run=True)
     assert script == str(harness.worker), "the last argument of the worker's argv is its script"
     proc = launch([*lockdown, "-e", PRELUDE + body, *args], home, worker_env(str(home), key))
     try:

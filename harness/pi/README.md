@@ -29,8 +29,10 @@ missing.
 node --permission --allow-fs-read=<this directory> worker.mjs
 ```
 
-- No file-system writes, child processes, worker threads or native addons. The permission model
-  does not cover the network: restrict egress to the model endpoint at the OS or container level.
+- The command above checks startup. Model runs on Node 25 and newer add `--allow-net`
+  before the script, even for the loopback mock. Restrict egress to the model endpoint
+  at the OS or container level.
+- No file-system writes, child processes, worker threads or native addons.
 - cwd and `HOME` are a fresh empty temporary directory. The environment is an explicit allowlist
   (`HOME`, `LANG`, and the key variable when a model needs one); nothing else is inherited.
 - The key reaches the worker only through that variable. It never appears in a protocol line;

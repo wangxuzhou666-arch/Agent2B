@@ -23,8 +23,9 @@ exception; the worker redacts it from what it writes and so does this side, as i
 JSON-escaped and URL-quoted (``secret_forms``).
 
 Lockdown: ``node --permission --allow-fs-read=<harness>`` (no writes, child processes, worker
-threads or addons), cwd and ``HOME`` a fresh empty temporary directory, an explicit environment
-allowlist, its own process group. Shutdown: after a host-initiated stop (an ``abort`` line) the
+threads or addons). Model runs add network access on Node 25+. The cwd is temporary,
+with an empty ``HOME``, an explicit environment allowlist and a separate process group.
+Shutdown: after a host-initiated stop (an ``abort`` line) the
 worker has ``GRACE_SECONDS`` to report; at the end of every run stdin is closed and the group is
 killed (SIGKILL) if the worker has not exited within ``GRACE_SECONDS``, at once after a protocol
 violation. stdout is
@@ -176,8 +177,12 @@ class PiHarness:
     def worker(self) -> Path:
         return self.root / "worker.mjs"
 
-    def argv(self) -> list[str]:
-        return [self.node, "--permission", f"--allow-fs-read={self.root}", str(self.worker)]
+    def argv(self, *, model_run: bool = False) -> list[str]:
+        flags = [self.node, "--permission", f"--allow-fs-read={self.root}"]
+        # Node 25+ blocks even loopback model requests. Startup only checks the handshake.
+        if model_run and int(self.node_version.split(".", 1)[0]) >= 25:
+            flags.append("--allow-net")
+        return [*flags, str(self.worker)]
 
 
 @dataclass(frozen=True)
@@ -408,8 +413,9 @@ class _Worker:
 
 
 def _spawn(harness: PiHarness, launcher: Launcher, home: str, key: str | None,
-           on_line: OnLine | None) -> _Worker:
-    return _Worker(launcher(harness.argv(), Path(home), worker_env(home, key)), on_line)
+           on_line: OnLine | None, *, model_run: bool) -> _Worker:
+    argv = harness.argv(model_run=model_run)
+    return _Worker(launcher(argv, Path(home), worker_env(home, key)), on_line)
 
 
 def check_worker(harness: PiHarness, *, launcher: Launcher = launch) -> dict[str, str | None]:
@@ -419,7 +425,7 @@ def check_worker(harness: PiHarness, *, launcher: Launcher = launch) -> dict[str
     worker = None
     try:
         try:
-            worker = _spawn(harness, launcher, home, None, None)
+            worker = _spawn(harness, launcher, home, None, None, model_run=False)
             hello = worker.read(HELLO_TIMEOUT_SECONDS)
         except OSError as exc:
             raise ExplorerUnavailable(f"{EXPLORER_ENV}=pi: the worker could not start "
@@ -552,7 +558,8 @@ class _Run:
             if key:
                 self.secrets.append(key)
             try:
-                worker = _spawn(self.x.harness, self.x.launcher, home, key, self.x.on_line)
+                worker = _spawn(self.x.harness, self.x.launcher, home, key, self.x.on_line,
+                                model_run=True)
             except OSError:
                 self.failure, self.detail = "worker_unavailable", "launch_failed"
             else:

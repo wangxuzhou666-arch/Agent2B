@@ -10,6 +10,7 @@ request's model is not asked at all, since only the worker would ask it.
 import logging
 import subprocess
 import time
+from dataclasses import replace
 
 import pytest
 
@@ -200,6 +201,26 @@ def test_the_start_up_check_fails_closed_when_the_worker_cannot_start(harness):
 
     with pytest.raises(ExplorerUnavailable, match="could not start"):
         check_worker(harness, launcher=broken)
+
+
+@pytest.mark.parametrize("version, network", [
+    ("22.19.0", []), ("24.22.1", []), ("25.0.0", ["--allow-net"]), ("26.15.1", ["--allow-net"]),
+])
+def test_only_model_runs_request_network_on_supported_node(make_world, harness, version, network):
+    harness = replace(harness, node_version=version)
+    seen = []
+
+    def spy(argv, cwd, env):
+        seen.append(argv)
+        return fake_launcher("answer")(argv, cwd, env)
+
+    base = [harness.node, "--permission", f"--allow-fs-read={harness.root}"]
+    check_worker(harness, launcher=spy)
+    assert seen == [[*base, str(harness.worker)]]
+    world = make_world(harness, launcher=spy)
+    seen.clear()
+    assert world.ask("olga")["answer"] == "All quiet."
+    assert seen == [[*base, *network, str(harness.worker)]]
 
 
 def test_the_worker_runs_locked_down_in_an_empty_home_with_nothing_inherited(harness):

@@ -158,8 +158,9 @@ the guard keeps a future edge from turning a refusal into a second try by a mode
 
 - File-system reads are limited to the worker's own install (`harness/pi`). No file-system
   writes, no child processes, no worker threads, no native addons.
-- The network is not restricted. It can reach any address its container can ([Known
-  limits](#known-limits)).
+- Model runs can reach any address the container can. Node 25 and newer require
+  `--allow-net` for this, even for loopback. The startup check omits that grant.
+  Older supported runtimes allow network access by default ([Known limits](#known-limits)).
 - Its working directory and `HOME` are a fresh, empty temporary directory, deleted after the run.
 - Its environment is an explicit allowlist: `HOME`, `LANG`, and the key variable when a model
   needs one. Nothing else is inherited.
