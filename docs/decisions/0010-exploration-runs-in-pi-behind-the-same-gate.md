@@ -139,7 +139,8 @@ whether each step may run, computes it, and records it.
   invalid `\u` escape dropped fields), and has a regression of its own, #11095 (a valid JSON
   object followed by trailing characters is rejected). The pin moves once 1.3.0 has been
   evaluated here.
-- **`node --permission` does not restrict the network.** The worker can reach any address its
+- **Model runs need network access.** Node 25 and newer require `--allow-net` for model runs,
+  including loopback. The startup check omits it. A model worker can reach any address its
   container can. Limiting egress to the model endpoint needs a firewall or proxy outside the
   application; the compose file does not provide one.
 - **`node --permission` is a safeguard, not a sandbox.** Node documents its permission model as a

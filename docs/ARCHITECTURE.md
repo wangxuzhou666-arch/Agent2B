@@ -319,8 +319,9 @@ only within its budget.
 
 **The worker.** One process per run (`harness/pi/worker.mjs`), started as
 `node --permission --allow-fs-read=<harness dir>`: file-system reads limited to the harness
-directory, no file writes, no child processes and no worker threads; the network is not
-restricted. Its working directory and `HOME` are a fresh empty temporary directory, its
+directory, no file writes, no child processes and no worker threads. Model runs add
+`--allow-net` on Node 25 and newer, including for the loopback provider. The startup check
+omits that flag. Its working directory and `HOME` are a fresh empty temporary directory, its
 environment is an allowlist (`HOME`, `LANG`, and `TWOTRACK_LLM_API_KEY` when a model needs one),
 and when the run ends the host closes its stdin and kills its process group if it has not exited
 after a short grace (at once after a protocol violation). The three Pi packages are pinned to one exact version in
@@ -344,8 +345,9 @@ Node process started with those flags and that environment can and cannot do
 (`tests/explore/test_lockdown.py`: reads outside the harness directory, writes, child processes
 and worker threads are refused with `ERR_ACCESS_DENIED`, native addons with
 `ERR_DLOPEN_DISABLED`, and the environment holds exactly the allowlisted names). On Node 22
-and 24 the permission model does not cover the network; Node 25 and later extend it to the
-network, and the host passes no flag to allow that (the image and CI use Node 24).
+and 24 the permission model does not cover the network. On Node 25 and later only the model
+process gets `--allow-net`. This allows all destinations, including the loopback mock. The
+startup check only needs the local handshake. CI runs the worker tests on Node 24 and 26.
 
 **Worker protocol** (`core/explore/protocol.py`, contract in `harness/pi/README.md`): UTF-8 JSON,
 one object per line, at most 1 MiB, stdout for protocol only, unknown fields refused. Worker to

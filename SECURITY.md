@@ -158,8 +158,9 @@ the guard keeps a future edge from turning a refusal into a second try by a mode
 
 - File-system reads are limited to the worker's own install (`harness/pi`). No file-system
   writes, no child processes, no worker threads, no native addons.
-- The network is not restricted. It can reach any address its container can ([Known
-  limits](#known-limits)).
+- Model runs can reach any address the container can. Node 25 and newer require
+  `--allow-net` for this, even for loopback. The startup check omits that grant.
+  Older supported runtimes allow network access by default ([Known limits](#known-limits)).
 - Its working directory and `HOME` are a fresh, empty temporary directory, deleted after the run.
 - Its environment is an explicit allowlist: `HOME`, `LANG`, and the key variable when a model
   needs one. Nothing else is inherited.
@@ -406,14 +407,15 @@ Each of these is a gap in what the code does today, not a design choice.
 
 - **The worker's network is not restricted, and its restrictions are not a sandbox.** On Node 22
   and 24, `node --permission` does not cover the network, and the API container has open egress:
-  this stack does not restrict its outbound traffic. (Node 25 and later extend the permission
-  model to the network, and the host passes no flag to allow it; the image and CI use Node 24.)
+  this stack does not restrict its outbound traffic. On Node 25 and newer the startup
+  check gets no network permission. A model run adds `--allow-net` for the whole process,
+  including when it talks to the loopback mock. The flag cannot limit destinations.
   The worker is given no tool of its own (every call is forwarded to the host), but the
   permission model is a "seat belt" for trusted code, and Node's security releases have fixed
   bypasses of it. The residual threat is a compromised dependency in `harness/pi`: it could use
   the open network to send out what the worker holds, which is the question, the tool results
-  and the model key if one is set. Keep Node on a current security release (the image pins
-  `node:24.22.1`), keep the exact pins and the lockfile, and put a firewall or an egress proxy
+  and the model key if one is set. Keep Node on a current security release, keep the
+  exact pins and the lockfile, and put a firewall or an egress proxy
   outside the stack that lets the container reach only the model endpoint.
 - **Memory and process limits belong to the compose file.** The budgets bound a run's turns,
   calls and time, not its memory or the number of processes. `docker-compose.yml` sets

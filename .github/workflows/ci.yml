@@ -30,6 +30,10 @@ jobs:
         with:
           enable-cache: true
       - run: uv sync --locked
+      - name: Check the locked environment
+        run: |
+          uv pip check
+          uv run --locked python -c "from importlib.util import find_spec; assert find_spec('orjson') is None"
       - run: uv run ruff check .
       # without Node and harness/pi installed, the `pi` tests skip here; the pi job runs them
       - run: uv run pytest
@@ -55,6 +59,15 @@ jobs:
       - run: uv run pytest -m pi
         env:
           TWOTRACK_REQUIRE_PI: "1"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - run: npm ci --ignore-scripts
+        working-directory: harness/pi
+      - name: Verify the worker and its permissions on Node 26
+        run: uv run pytest -m pi
+        env:
+          TWOTRACK_REQUIRE_PI: "1"
 
   web:
     runs-on: ubuntu-latest
@@ -71,7 +84,7 @@ jobs:
           package_json_file: web/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
@@ -98,7 +111,7 @@ jobs:
           package_json_file: web/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24
+          node-version: 26
           cache: pnpm
           cache-dependency-path: web/pnpm-lock.yaml
       - run: pnpm install --frozen-lockfile
