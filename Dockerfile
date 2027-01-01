@@ -15,7 +15,7 @@ FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada
 
 # Node for the Pi worker, on the same release as the console image (web/Dockerfile). This stage
 # installs the worker's packages; the runtime stage also takes the `node` binary from here.
-FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS pi
+FROM node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea AS pi
 WORKDIR /app/harness/pi
 COPY harness/pi/package.json harness/pi/package-lock.json ./
 # The lockfile's exact tree, install scripts off (none is needed). Source maps and type

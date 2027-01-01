@@ -10,7 +10,7 @@
 # get the same release. Move the tag and the digest together, here and in the API image's
 # Dockerfile; `docker buildx imagetools inspect <image:tag>` prints the digest.
 
-FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS base
+FROM node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea AS base
 ENV NEXT_TELEMETRY_DISABLED=1
 # The pnpm that web/package.json pins in "packageManager". Installed with npm instead of
 # corepack so the pin does not depend on the Node image bundling corepack (Node 25+ does not).
@@ -38,7 +38,7 @@ RUN mkdir -p public \
  && pnpm build
 
 
-FROM node:26.15.1-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e AS runtime
+FROM node:24.22.1-trixie-slim@sha256:43b9ba1142b8dcf33fa8f922ca1be85714adc444e0586c7cf7726daaeabc1bea AS runtime
 
 LABEL org.opencontainers.image.title="twotrack-web" \
       org.opencontainers.image.description="twotrack console" \
