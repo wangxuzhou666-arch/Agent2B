@@ -63,6 +63,10 @@ LABEL org.opencontainers.image.title="twotrack-api" \
       org.opencontainers.image.description="twotrack API server" \
       org.opencontainers.image.licenses="Apache-2.0"
 
+# The standalone Node executable links against the system C++ and atomic runtimes.
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 libstdc++6 \
+ && rm -rf /var/lib/apt/lists/*
+
 # Fixed uid/gid so a bind-mounted data directory can be chown'd from the host. /data is created
 # here, owned by that user: a new named volume copies the ownership of its mount point.
 RUN groupadd --gid 10001 twotrack \
@@ -94,6 +98,8 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 WORKDIR /app
 USER twotrack
+# Check the copied executable in the final image, where the build stage's libraries are absent.
+RUN /usr/local/bin/node --version
 EXPOSE 8000
 
 # The CLI is the entrypoint so `docker compose run --rm api users add ...` works as written.
