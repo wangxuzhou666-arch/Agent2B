@@ -319,8 +319,9 @@ only within its budget.
 
 **The worker.** One process per run (`harness/pi/worker.mjs`), started as
 `node --permission --allow-fs-read=<harness dir>`: file-system reads limited to the harness
-directory, no file writes, no child processes and no worker threads; the network is not
-restricted. Its working directory and `HOME` are a fresh empty temporary directory, its
+directory, no file writes, no child processes and no worker threads. Model runs add
+`--allow-net` on Node 25 and newer, including for the loopback provider. The startup check
+omits that flag. Its working directory and `HOME` are a fresh empty temporary directory, its
 environment is an allowlist (`HOME`, `LANG`, and `TWOTRACK_LLM_API_KEY` when a model needs one),
 and when the run ends the host closes its stdin and kills its process group if it has not exited
 after a short grace (at once after a protocol violation). The three Pi packages are pinned to one exact version in

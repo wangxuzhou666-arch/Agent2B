@@ -55,6 +55,15 @@ jobs:
       - run: uv run pytest -m pi
         env:
           TWOTRACK_REQUIRE_PI: "1"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+      - run: npm ci --ignore-scripts
+        working-directory: harness/pi
+      - name: Verify the worker and its permissions on Node 26
+        run: uv run pytest -m pi
+        env:
+          TWOTRACK_REQUIRE_PI: "1"
 
   web:
     runs-on: ubuntu-latest
